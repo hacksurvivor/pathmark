@@ -60,6 +60,11 @@ export declare class PathmarkStore {
         decidedBy?: string;
         note?: string;
         inheritPlacement?: boolean;
+        /** Decide only if the proposal and these records (id -> updatedAt) are still the revisions the decider saw. */
+        expect?: {
+            updatedAt: string;
+            records?: Record<string, string>;
+        };
     }): Promise<PathmarkRecord | undefined>;
     count(): Promise<number>;
     recordsWithTags(tags: string[], options?: {
@@ -135,6 +140,10 @@ export declare class PathmarkStore {
     private replaceCanonical;
     private createBackup;
     private withWriteLock;
+}
+/** A decision was refused because what it was based on changed meanwhile; decide again on the current revision. */
+export declare class StaleDecisionError extends Error {
+    constructor(message: string);
 }
 /** Tags only automatic capture sets; together with role-user they mark the user's verbatim words. */
 export declare const CAPTURE_MARKER_TAGS: Set<string>;

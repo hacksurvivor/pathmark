@@ -315,7 +315,15 @@ export class PathmarkStore {
   async decideConclusion(
     id: string,
     status: "approved" | "rejected",
-    patch: { text?: string; tags?: string[]; decidedBy?: string; note?: string; inheritPlacement?: boolean } = {},
+    patch: {
+      text?: string;
+      tags?: string[];
+      decidedBy?: string;
+      note?: string;
+      inheritPlacement?: boolean;
+      /** Decide only if the proposal and these records (id -> updatedAt) are still the revisions the decider saw. */
+      expect?: { updatedAt: string; records?: Record<string, string> };
+    } = {},
   ): Promise<PathmarkRecord | undefined> {
     await this.ensureReady();
     return this.withWriteLock(async () => {
@@ -324,6 +332,13 @@ export class PathmarkStore {
       if (!row) return undefined;
       const existing = rowToRecord(row);
       if (existing.kind !== "conclusion") throw new Error("Only conclusions can be approved or rejected");
+      if (patch.expect) {
+        if (existing.updatedAt !== patch.expect.updatedAt) throw new StaleDecisionError(`${id} changed after it was reviewed`);
+        for (const [recordId, seen] of Object.entries(patch.expect.records ?? {})) {
+          const current = db.prepare("SELECT updated_at FROM records WHERE id = ? AND deleted_at IS NULL").get(recordId) as { updated_at: string } | undefined;
+          if (current?.updated_at !== seen) throw new StaleDecisionError(`${recordId} changed after the review saw it`);
+        }
+      }
       const currentStatus = conclusionApprovalStatus(existing);
       if (currentStatus === status) return existing;
       if (currentStatus !== "pending") throw new Error(`Conclusion is ${currentStatus}; only pending conclusions can be decided`);
@@ -1236,6 +1251,14 @@ function compactRecords(
       });
   }
   return [...candidates, ...tombstones].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/** A decision was refused because what it was based on changed meanwhile; decide again on the current revision. */
+export class StaleDecisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StaleDecisionError";
+  }
 }
 
 /** Tags only automatic capture sets; together with role-user they mark the user's verbatim words. */

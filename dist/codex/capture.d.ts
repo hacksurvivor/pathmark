@@ -28,5 +28,6 @@ export declare function captureExternalTurn(input: {
 export declare function writeback(input: CodexHookInput): Promise<string>;
 export declare const SCRATCH_PROJECT = "personal";
 export declare function projectNameFromCwd(cwd: string): string;
+export declare function legacyProjectTagFromCwd(cwd: string | undefined): string | undefined;
 export declare function projectTagFromCwd(cwd: string | undefined): string | undefined;
 export declare function workspaceTagFromCwd(cwd: string | undefined): string | undefined;

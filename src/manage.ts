@@ -114,7 +114,8 @@ export async function runManagementCommand(command: string, args: string[]): Pro
       apply: options.flags.has("apply"),
       max: numberOption(options, "max", 100),
       batchSize: numberOption(options, "batch-size", 8),
-      tags: scopedTags(options.values.get("tag") ?? [], option(options, "namespace")),
+      projects: options.values.get("project"),
+      namespace: option(options, "namespace"),
     });
     console.log(JSON.stringify(result, null, 2));
     if (Array.isArray(result.errors) && result.errors.length > 0) process.exitCode = 1;

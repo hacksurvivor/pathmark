@@ -284,7 +284,7 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
     return { ...base, action: approve ? "approved" : "pending", id: record.id };
 }
 // The user's own words: a prompt captured by the hooks (role-user + codex-raw). MCP writes can't set codex-raw.
-function isOwnerWords(record) {
+export function isOwnerWords(record) {
     // A record whose text was ever edited (history) is no longer verbatim, whatever its tags say.
     // Relayed messages (T3 tool messages, delegate results, notifications) arrive as user turns but aren't the owner's
     // words; older captures without the tag are recognised by their text.

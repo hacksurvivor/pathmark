@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -673,6 +673,8 @@ function promptRecallTagFilters(input: CodexHookInput): string[][] {
   if (workspaceTag) filters.push([workspaceTag]);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) filters.push([projectTag]);
+  const legacyTag = legacyProjectTagFromCwd(input.cwd);
+  if (legacyTag && legacyTag !== projectTag) filters.push([legacyTag]);
   const session = input.session_id?.trim();
   if (session) filters.push([`session:${session}`]);
   return filters;
@@ -694,6 +696,8 @@ function primaryPromptRecallTags(input: CodexHookInput): string[] {
   if (workspaceTag) tags.push(workspaceTag);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
+  const legacyTag = legacyProjectTagFromCwd(input.cwd);
+  if (legacyTag && legacyTag !== projectTag) tags.push(legacyTag);
   const session = input.session_id?.trim();
   if (session) tags.push(`session:${session}`);
   return tags;
@@ -716,26 +720,23 @@ function recallTermsFromCwd(cwd: string | undefined): string[] {
 export const SCRATCH_PROJECT = "personal";
 
 // The project a folder belongs to: the git repository it sits in (a worktree counts as its main repository, a
-// subfolder as its repo), else the folder's own name. Stops below the home folder, which may be a dotfiles repo.
+// subfolder as its repo), else the folder's own name. Works on the physical path (symlinks resolved) and stops below
+// the home folder, which may be a dotfiles repo.
 export function projectNameFromCwd(cwd: string): string {
-  const start = path.resolve(cwd.trim());
-  if (/[\\/]\.t3[\\/]scratch(?:[\\/]|$)/.test(start)) return SCRATCH_PROJECT;
+  const given = path.resolve(cwd.trim());
+  if (SCRATCH_PATH.test(given)) return SCRATCH_PROJECT;
+  let start = given;
+  try {
+    start = realpathSync(given);
+  } catch {
+    // a folder that's gone: use the path as given
+  }
+  if (SCRATCH_PATH.test(start)) return SCRATCH_PROJECT;
   const home = path.resolve(os.homedir());
   let dir = start;
   for (let depth = 0; depth < 40 && dir !== home; depth += 1) {
-    const dotGit = path.join(dir, ".git");
-    try {
-      const stat = statSync(dotGit);
-      if (stat.isDirectory()) return path.basename(dir);
-      if (stat.isFile()) {
-        // A worktree's .git file points into <main>/.git/worktrees/<name>; anything else (a submodule) is its own repo.
-        const gitdir = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
-        const parts = gitdir ? path.resolve(dir, gitdir).split(/[\\/]\.git[\\/]worktrees[\\/]/) : [];
-        return parts.length > 1 ? path.basename(parts[0]) : path.basename(dir);
-      }
-    } catch {
-      // no .git here: keep walking up
-    }
+    const found = repositoryNameAt(dir);
+    if (found) return found;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -743,9 +744,60 @@ export function projectNameFromCwd(cwd: string): string {
   return path.basename(start);
 }
 
+const SCRATCH_PATH = /[\\/]\.t3[\\/]scratch(?:[\\/]|$)/;
+const GIT_FILE_LIMIT = 4_096;
+
+// `.git` as a folder: this is the repo. As a file (worktree, submodule, --separate-git-dir), read a bounded header:
+// a worktree's gitdir is <common>/worktrees/<name> with a `commondir` file; its main checkout is the common dir's
+// parent when that is a `.git` folder, else the common dir's own name without `.git`.
+function repositoryNameAt(dir: string): string | undefined {
+  const dotGit = path.join(dir, ".git");
+  let stat;
+  try {
+    stat = lstatSync(dotGit);
+  } catch {
+    return undefined;
+  }
+  if (stat.isDirectory()) return path.basename(dir);
+  if (!stat.isFile()) return path.basename(dir);
+  const gitdirLine = readHead(dotGit)?.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  if (!gitdirLine) return path.basename(dir);
+  const gitdir = path.resolve(dir, gitdirLine);
+  const commondirLine = readHead(path.join(gitdir, "commondir"))?.trim().split(/\r?\n/)[0];
+  if (!commondirLine) return path.basename(dir); // a submodule or a plain --separate-git-dir checkout: its own repo
+  const common = path.resolve(gitdir, commondirLine);
+  if (path.basename(common) === ".git") return path.basename(path.dirname(common));
+  return path.basename(common).replace(/\.git$/i, "") || path.basename(dir);
+}
+
+function readHead(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(GIT_FILE_LIMIT);
+    const read = readSync(fd, buffer, 0, GIT_FILE_LIMIT, 0);
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+// The tag older captures used (the folder's own name), so lookups still find conclusions tagged that way.
+export function legacyProjectTagFromCwd(cwd: string | undefined): string | undefined {
+  if (!cwd?.trim()) return undefined;
+  return projectTagFromName(path.basename(cwd.trim()));
+}
+
 export function projectTagFromCwd(cwd: string | undefined): string | undefined {
   if (!cwd?.trim()) return undefined;
-  const project = projectNameFromCwd(cwd)
+  return projectTagFromName(projectNameFromCwd(cwd));
+}
+
+function projectTagFromName(name: string): string | undefined {
+  const project = name
     .toLowerCase()
     .replace(/[^a-z0-9_.-]+/g, "-")
     .replace(/^-+|-+$/g, "");

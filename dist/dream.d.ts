@@ -24,6 +24,7 @@ export interface DreamOptions {
     now?: Date;
 }
 export declare function dreamMemory(store: PathmarkStore, config: PathmarkConfig, options?: DreamOptions): Promise<Record<string, unknown>>;
+export declare function isOwnerWords(record: PathmarkRecord): boolean;
 export declare function boundedEvidence(record: PathmarkRecord): PathmarkRecord;
 export declare function asSearchResult(record: PathmarkRecord): SearchResult;
 export declare function parseJsonObject(text: string): unknown;
