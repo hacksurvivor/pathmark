@@ -79,6 +79,7 @@ try {
   await store.addRecords([
     { id: "ev-1", kind: "memory", text: "Alpha deploys go through staging first.", tags: ["project:alpha", "role-user", "codex-raw"], source: "test", createdAt: recent(200) },
     pending("p-good", "Alpha deploys go through staging first (2026-12-07).", { evidenceIds: ["ev-1"] }),
+    pending("p-update", "Alpha deploys go through staging, then canary.", { evidenceIds: ["ev-1"], supersedes: "p-good" }),
     pending("p-transient", "The alpha build is running now.", { evidenceIds: ["ev-1"] }),
     pending("p-noevidence", "Alpha uses Redis.", { evidenceIds: ["gone"] }),
     pending("p-stale", "Alpha runs in Oslo.", { evidenceIds: ["ev-1"], supersedes: "missing-fact" }),
@@ -109,7 +110,7 @@ try {
 
   const result = await reviewPending(store, reviewConfig, { apply: true, batchSize: 1 });
   assert.deepEqual(result.errors, []);
-  assert.equal(result.undecided, 1, "a proposal the reviewer skipped stays pending");
+  assert.equal(result.undecided, 2, "a proposal the reviewer skipped, and an update of a pending one, stay pending");
   assert.equal(result.stale, 1, "a proposal whose evidence changed during the review is not decided");
   const status = async (id) => (await store.get(id)).approval;
   assert.equal((await status("p-good")).status, "approved");
@@ -119,6 +120,7 @@ try {
   assert.equal((await status("p-noevidence")).status, "rejected", "nothing to check it against: never approved");
   assert.equal((await status("p-stale")).status, "rejected", "a replacement of a fact that is gone is rejected, not guessed at");
   assert.equal((await status("p-undecided")).status, "pending");
+  assert.equal((await status("p-update")).status, "pending", "an update of a still-pending proposal waits for it");
   assert.equal((await status("p-relayed")).status, "rejected", "relayed turns are not trusted evidence");
   assert.equal((await status("p-agentnote")).status, "rejected", "a memory written through MCP is not trusted evidence");
   assert.equal((await status("p-race")).status, "pending", "evidence edited during the review: the verdict is not applied");

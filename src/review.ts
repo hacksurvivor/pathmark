@@ -116,6 +116,11 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
     const reviewable: PathmarkRecord[] = [];
     for (const record of scope.records) {
       const target = record.supersedes ? byId.get(record.supersedes) : undefined;
+      if (target && !target.deletedAt && conclusionApprovalStatus(target) === "pending") {
+        // An update of a proposal that is itself still pending waits until that one is decided.
+        undecided += 1;
+        continue;
+      }
       const reason = isQuarantined(record)
         ? "Quarantined or instruction-like text."
         : record.supersedes && (!target || target.deletedAt || conclusionApprovalStatus(target) !== "approved")
@@ -183,7 +188,7 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
         if (apply) {
           // The verdict holds only for the revisions the reviewer saw (evidence, the replaced fact and every fact shown);
           // the store checks them under its write lock, so anything edited meanwhile waits for the next run.
-          const seen: Record<string, string> = Object.fromEntries(citedTrusted.map((id) => [id, evidence.get(id)!.updatedAt]));
+          const seen: Record<string, string> = Object.fromEntries([...evidence.values()].map((item) => [item.id, item.updatedAt]));
           for (const fact of shownFacts) seen[fact.id] = fact.updatedAt;
           const result = await applyDecision(store, record, decision, seen, errors, () => (stale += 1));
           if (result && decision.verdict === "approve") {
