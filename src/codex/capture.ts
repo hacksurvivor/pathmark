@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   consolidationNudge,
@@ -41,6 +43,14 @@ export interface CodexHookInput {
   call_id?: string;
   duration_ms?: number;
   timestamp?: string;
+}
+
+// Which harness this hook process captures for. Each hook runs in its own process, so a module setting is enough.
+// `codex-raw` and `codex-session` stay on every capture as the internal capture markers; `harness:` says who it was.
+export type CaptureHarness = "claude-code" | "codex" | "portable";
+let captureHarness: CaptureHarness | undefined;
+export function setCaptureHarness(harness: CaptureHarness): void {
+  captureHarness = harness;
 }
 
 const TRIVIAL_PROMPT = /^(?:y|n|yes|no|ok|okay|sure|thanks|yep|nope|continue|go ahead|do it|proceed)\.?$/i;
@@ -327,6 +337,7 @@ function activityRecord(input: {
     "role-tool",
     `session:${input.sessionId}`,
   ];
+  if (captureHarness) tags.push(`harness:${captureHarness}`);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
   const workspaceTag = workspaceTagFromCwd(input.cwd);
@@ -555,6 +566,7 @@ function capturedRecord(input: {
   const redacted = redactSecrets(input.text);
   const roleTag = `role-${input.role}`;
   const tags = ["codex-raw", "codex-session", roleTag, `session:${input.sessionId}`];
+  if (captureHarness) tags.push(`harness:${captureHarness}`);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
   const workspaceTag = workspaceTagFromCwd(input.cwd);
@@ -700,10 +712,40 @@ function recallTermsFromCwd(cwd: string | undefined): string[] {
   return tokenizeSearchText(basename).filter((term) => !GENERIC_RECALL_TOKENS.has(term));
 }
 
+// T3 Code's "No project" threads run in ~/.t3/scratch/<date-slug>: personal errands, not a repo.
+export const SCRATCH_PROJECT = "personal";
+
+// The project a folder belongs to: the git repository it sits in (a worktree counts as its main repository, a
+// subfolder as its repo), else the folder's own name. Stops below the home folder, which may be a dotfiles repo.
+export function projectNameFromCwd(cwd: string): string {
+  const start = path.resolve(cwd.trim());
+  if (/[\\/]\.t3[\\/]scratch(?:[\\/]|$)/.test(start)) return SCRATCH_PROJECT;
+  const home = path.resolve(os.homedir());
+  let dir = start;
+  for (let depth = 0; depth < 40 && dir !== home; depth += 1) {
+    const dotGit = path.join(dir, ".git");
+    try {
+      const stat = statSync(dotGit);
+      if (stat.isDirectory()) return path.basename(dir);
+      if (stat.isFile()) {
+        // A worktree's .git file points into <main>/.git/worktrees/<name>; anything else (a submodule) is its own repo.
+        const gitdir = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+        const parts = gitdir ? path.resolve(dir, gitdir).split(/[\\/]\.git[\\/]worktrees[\\/]/) : [];
+        return parts.length > 1 ? path.basename(parts[0]) : path.basename(dir);
+      }
+    } catch {
+      // no .git here: keep walking up
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.basename(start);
+}
+
 export function projectTagFromCwd(cwd: string | undefined): string | undefined {
   if (!cwd?.trim()) return undefined;
-  const project = path
-    .basename(cwd.trim())
+  const project = projectNameFromCwd(cwd)
     .toLowerCase()
     .replace(/[^a-z0-9_.-]+/g, "-")
     .replace(/^-+|-+$/g, "");

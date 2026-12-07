@@ -4,7 +4,9 @@ The README keeps the newest user-facing changes at the top. Detailed, immutable 
 
 ## Unreleased
 
-No unreleased changes.
+- `pathmark review`: an agent reviewer approves or rejects pending conclusions against the evidence they cite, so proposals don't pile up for a person.
+- Capture tags a project by its git repository: a worktree counts as its main repo and a subfolder as its repo; T3 Code scratch threads get `project:personal`.
+- Captures carry `harness:claude-code`, `harness:codex` or `harness:portable`, so Claude Code sessions are no longer indistinguishable from Codex ones.
 
 ## Releases
 

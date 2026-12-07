@@ -1,5 +1,5 @@
 import { open } from "node:fs/promises";
-import { captureExternalTurn, observe, prompt, recall, type CodexHookInput } from "./codex/capture.js";
+import { captureExternalTurn, observe, prompt, recall, setCaptureHarness, type CodexHookInput } from "./codex/capture.js";
 
 type HookEvent = "session-start" | "before-agent" | "after-tool" | "after-agent";
 
@@ -11,6 +11,7 @@ export async function runPortableHook(event: string | undefined, args: string[] 
     throw new Error("Usage: pathmark hook <session-start|before-agent|after-tool|after-agent> [--client=claude-code]");
   }
   const client: HookClient = args.includes("--client=claude-code") ? "claude-code" : "portable";
+  setCaptureHarness(client === "claude-code" ? "claude-code" : "portable");
   const hookContext = (context: string) => (client === "claude-code" ? context : portableContext(context));
   const input = await readInput();
   const common: CodexHookInput = {

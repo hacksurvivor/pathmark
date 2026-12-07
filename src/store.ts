@@ -1476,6 +1476,7 @@ function contentHash(record: Pick<PathmarkRecord, "id" | "kind" | "text" | "tags
       tag !== "immediate-prompt" &&
       tag !== "codex-raw" &&
       tag !== "codex-session" &&
+      !tag.startsWith("harness:") &&
       tag !== "redacted" &&
       tag !== "relayed" && // derived from the text, so it never makes two copies of one message distinct
       !APPROVAL_STATE_TAGS.has(tag),

@@ -463,14 +463,14 @@ async function writeState(file, state) {
     await writeFile(tmp, `${JSON.stringify(state)}\n`, "utf8");
     await rename(tmp, file);
 }
-function boundedEvidence(record) {
+export function boundedEvidence(record) {
     const text = record.text
         .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
         .replace(/:codex-annotation\{[^\n}]*\}/g, "")
         .trim();
     return { ...record, text: text.length <= EVIDENCE_TEXT_LIMIT ? text : `${text.slice(0, EVIDENCE_TEXT_LIMIT - 1).trimEnd()}…` };
 }
-function asSearchResult(record) {
+export function asSearchResult(record) {
     return { record, score: 1, matchedTerms: [] };
 }
 function projectTag(value) {
@@ -481,7 +481,7 @@ function oneLine(text) {
     const flat = text.replace(/\s+/g, " ").trim();
     return flat.length <= 300 ? flat : `${flat.slice(0, 299)}…`;
 }
-function parseJsonObject(text) {
+export function parseJsonObject(text) {
     const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
     const candidate = fenced ?? text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
     if (!candidate)
@@ -499,7 +499,7 @@ function normalizeTags(tags) {
 function clamp(value, minimum, maximum) {
     return Math.max(minimum, Math.min(Math.trunc(value), maximum));
 }
-function isObject(value) {
+export function isObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 //# sourceMappingURL=dream.js.map

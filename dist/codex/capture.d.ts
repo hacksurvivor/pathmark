@@ -13,6 +13,8 @@ export interface CodexHookInput {
     duration_ms?: number;
     timestamp?: string;
 }
+export type CaptureHarness = "claude-code" | "codex" | "portable";
+export declare function setCaptureHarness(harness: CaptureHarness): void;
 export declare function recall(input: CodexHookInput): Promise<string>;
 export declare function prompt(input: CodexHookInput): Promise<string>;
 export declare function observe(input: CodexHookInput): Promise<string>;
@@ -24,5 +26,7 @@ export declare function captureExternalTurn(input: {
     at?: string;
 }): Promise<void>;
 export declare function writeback(input: CodexHookInput): Promise<string>;
+export declare const SCRATCH_PROJECT = "personal";
+export declare function projectNameFromCwd(cwd: string): string;
 export declare function projectTagFromCwd(cwd: string | undefined): string | undefined;
 export declare function workspaceTagFromCwd(cwd: string | undefined): string | undefined;

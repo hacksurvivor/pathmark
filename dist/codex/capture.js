@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { consolidationNudge, prepareConsolidationBatch, } from "../consolidate.js";
 import { loadConfig } from "../config.js";
@@ -13,6 +15,10 @@ import { tokenizeSearchText } from "../tokenize.js";
 import { captureToolActivity, digest } from "./activity.js";
 import { readCursorState, writeCursor } from "./cursor.js";
 import { isNonInteractiveCodexSession, normalizeCodexUserMessage, readCodexLegacyNoiseTurns, readCodexToolResults, readCodexTranscriptStrict, } from "./transcript.js";
+let captureHarness;
+export function setCaptureHarness(harness) {
+    captureHarness = harness;
+}
 const TRIVIAL_PROMPT = /^(?:y|n|yes|no|ok|okay|sure|thanks|yep|nope|continue|go ahead|do it|proceed)\.?$/i;
 const MEMORY_CUE = /\b(?:before|previous|previously|earlier|last time|remember|memory|context|history|decided|decision|same as|again|preference|prefer|repo|project)\b/i;
 const GENERIC_RECALL_TOKENS = new Set(["codex", "coding", "users", "user", "mac", "home", "documents"]);
@@ -243,6 +249,8 @@ function activityRecord(input) {
         "role-tool",
         `session:${input.sessionId}`,
     ];
+    if (captureHarness)
+        tags.push(`harness:${captureHarness}`);
     const projectTag = projectTagFromCwd(input.cwd);
     if (projectTag)
         tags.push(projectTag);
@@ -435,6 +443,8 @@ function capturedRecord(input) {
     const redacted = redactSecrets(input.text);
     const roleTag = `role-${input.role}`;
     const tags = ["codex-raw", "codex-session", roleTag, `session:${input.sessionId}`];
+    if (captureHarness)
+        tags.push(`harness:${captureHarness}`);
     const projectTag = projectTagFromCwd(input.cwd);
     if (projectTag)
         tags.push(projectTag);
@@ -575,11 +585,43 @@ function recallTermsFromCwd(cwd) {
     const basename = path.basename(cwd.trim());
     return tokenizeSearchText(basename).filter((term) => !GENERIC_RECALL_TOKENS.has(term));
 }
+// T3 Code's "No project" threads run in ~/.t3/scratch/<date-slug>: personal errands, not a repo.
+export const SCRATCH_PROJECT = "personal";
+// The project a folder belongs to: the git repository it sits in (a worktree counts as its main repository, a
+// subfolder as its repo), else the folder's own name. Stops below the home folder, which may be a dotfiles repo.
+export function projectNameFromCwd(cwd) {
+    const start = path.resolve(cwd.trim());
+    if (/[\\/]\.t3[\\/]scratch(?:[\\/]|$)/.test(start))
+        return SCRATCH_PROJECT;
+    const home = path.resolve(os.homedir());
+    let dir = start;
+    for (let depth = 0; depth < 40 && dir !== home; depth += 1) {
+        const dotGit = path.join(dir, ".git");
+        try {
+            const stat = statSync(dotGit);
+            if (stat.isDirectory())
+                return path.basename(dir);
+            if (stat.isFile()) {
+                // A worktree's .git file points into <main>/.git/worktrees/<name>; anything else (a submodule) is its own repo.
+                const gitdir = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+                const parts = gitdir ? path.resolve(dir, gitdir).split(/[\\/]\.git[\\/]worktrees[\\/]/) : [];
+                return parts.length > 1 ? path.basename(parts[0]) : path.basename(dir);
+            }
+        }
+        catch {
+            // no .git here: keep walking up
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir)
+            break;
+        dir = parent;
+    }
+    return path.basename(start);
+}
 export function projectTagFromCwd(cwd) {
     if (!cwd?.trim())
         return undefined;
-    const project = path
-        .basename(cwd.trim())
+    const project = projectNameFromCwd(cwd)
         .toLowerCase()
         .replace(/[^a-z0-9_.-]+/g, "-")
         .replace(/^-+|-+$/g, "");

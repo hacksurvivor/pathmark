@@ -4,6 +4,7 @@ import path from "node:path";
 import { auditMemory } from "./audit.js";
 import { consolidateMemory } from "./consolidate.js";
 import { dreamMemory } from "./dream.js";
+import { reviewPending } from "./review.js";
 import { recordRecallFeedback } from "./feedback.js";
 import { loadConfig } from "./config.js";
 import { answerMemory } from "./memory-query.js";
@@ -106,6 +107,17 @@ export async function runManagementCommand(command: string, args: string[]): Pro
     if (Array.isArray(result.projects) && result.projects.some((project) => (project as { errors?: unknown[] }).errors?.length)) {
       process.exitCode = 1;
     }
+    return;
+  }
+  if (command === "review") {
+    const result = await reviewPending(store, config, {
+      apply: options.flags.has("apply"),
+      max: numberOption(options, "max", 100),
+      batchSize: numberOption(options, "batch-size", 8),
+      tags: scopedTags(options.values.get("tag") ?? [], option(options, "namespace")),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (Array.isArray(result.errors) && result.errors.length > 0) process.exitCode = 1;
     return;
   }
   if (command === "audit") {

@@ -578,7 +578,7 @@ async function writeState(file: string, state: DreamState): Promise<void> {
   await rename(tmp, file);
 }
 
-function boundedEvidence(record: PathmarkRecord): PathmarkRecord {
+export function boundedEvidence(record: PathmarkRecord): PathmarkRecord {
   const text = record.text
     .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
     .replace(/:codex-annotation\{[^\n}]*\}/g, "")
@@ -586,7 +586,7 @@ function boundedEvidence(record: PathmarkRecord): PathmarkRecord {
   return { ...record, text: text.length <= EVIDENCE_TEXT_LIMIT ? text : `${text.slice(0, EVIDENCE_TEXT_LIMIT - 1).trimEnd()}…` };
 }
 
-function asSearchResult(record: PathmarkRecord): SearchResult {
+export function asSearchResult(record: PathmarkRecord): SearchResult {
   return { record, score: 1, matchedTerms: [] };
 }
 
@@ -600,7 +600,7 @@ function oneLine(text: string): string {
   return flat.length <= 300 ? flat : `${flat.slice(0, 299)}…`;
 }
 
-function parseJsonObject(text: string): unknown {
+export function parseJsonObject(text: string): unknown {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
   const candidate = fenced ?? text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
   if (!candidate) return undefined;
@@ -619,6 +619,6 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(Math.trunc(value), maximum));
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -33,10 +33,14 @@ published to npm as `pathmark` and to the MCP Registry as `io.github.hacksurvivo
 
 - `src/store.ts`: canonical JSONL store + rebuildable SQLite index (`memory.index.v5.sqlite`), locks, compaction, merge.
 - `src/codex/`: capture hooks and transcript parsing (shared by Claude Code via `src/hook-cli.ts`).
-- `src/consolidate.ts` (bounded batches for an agent), `src/dream.ts` (unattended nightly consolidation).
+- `src/consolidate.ts` (bounded batches for an agent), `src/dream.ts` (unattended nightly consolidation), `src/review.ts`
+  (unattended agent review of pending conclusions).
 - `src/mcp.ts`: MCP tools and server instructions. `src/manage.ts`: CLI management commands.
 
 ## Gotchas
+
+- `codex-raw` and `codex-session` are internal capture markers on every capture, Claude Code's too (dream trust and
+  dedupe depend on them); the `harness:` tag says which harness it was. Don't rename the markers.
 
 - The SQLite index is derived from `memory.jsonl`: delete it to rebuild, never repair it in place.
 - Claude synthesis must not use `claude --bare` (API-key only, breaks subscription users). It runs with no tools, no MCP,
