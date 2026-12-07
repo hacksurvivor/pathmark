@@ -1,5 +1,5 @@
 import type { PathmarkStore } from "./store.js";
-import type { PathmarkConfig } from "./types.js";
+import type { PathmarkConfig, PathmarkRecord, SearchResult } from "./types.js";
 export interface DreamOptions {
     /** Project names or `project:` tags. Default: every project with new evidence. */
     projects?: string[];
@@ -24,3 +24,8 @@ export interface DreamOptions {
     now?: Date;
 }
 export declare function dreamMemory(store: PathmarkStore, config: PathmarkConfig, options?: DreamOptions): Promise<Record<string, unknown>>;
+export declare function isOwnerWords(record: PathmarkRecord): boolean;
+export declare function boundedEvidence(record: PathmarkRecord): PathmarkRecord;
+export declare function asSearchResult(record: PathmarkRecord): SearchResult;
+export declare function parseJsonObject(text: string): unknown;
+export declare function isObject(value: unknown): value is Record<string, unknown>;

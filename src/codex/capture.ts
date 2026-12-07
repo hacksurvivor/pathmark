@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   consolidationNudge,
@@ -41,6 +43,14 @@ export interface CodexHookInput {
   call_id?: string;
   duration_ms?: number;
   timestamp?: string;
+}
+
+// Which harness this hook process captures for. Each hook runs in its own process, so a module setting is enough.
+// `codex-raw` and `codex-session` stay on every capture as the internal capture markers; `harness:` says who it was.
+export type CaptureHarness = "claude-code" | "codex" | "portable";
+let captureHarness: CaptureHarness | undefined;
+export function setCaptureHarness(harness: CaptureHarness): void {
+  captureHarness = harness;
 }
 
 const TRIVIAL_PROMPT = /^(?:y|n|yes|no|ok|okay|sure|thanks|yep|nope|continue|go ahead|do it|proceed)\.?$/i;
@@ -327,6 +337,7 @@ function activityRecord(input: {
     "role-tool",
     `session:${input.sessionId}`,
   ];
+  if (captureHarness) tags.push(`harness:${captureHarness}`);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
   const workspaceTag = workspaceTagFromCwd(input.cwd);
@@ -555,6 +566,7 @@ function capturedRecord(input: {
   const redacted = redactSecrets(input.text);
   const roleTag = `role-${input.role}`;
   const tags = ["codex-raw", "codex-session", roleTag, `session:${input.sessionId}`];
+  if (captureHarness) tags.push(`harness:${captureHarness}`);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
   const workspaceTag = workspaceTagFromCwd(input.cwd);
@@ -661,6 +673,8 @@ function promptRecallTagFilters(input: CodexHookInput): string[][] {
   if (workspaceTag) filters.push([workspaceTag]);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) filters.push([projectTag]);
+  const legacyTag = legacyProjectTagFromCwd(input.cwd);
+  if (legacyTag && legacyTag !== projectTag) filters.push([legacyTag]);
   const session = input.session_id?.trim();
   if (session) filters.push([`session:${session}`]);
   return filters;
@@ -682,6 +696,8 @@ function primaryPromptRecallTags(input: CodexHookInput): string[] {
   if (workspaceTag) tags.push(workspaceTag);
   const projectTag = projectTagFromCwd(input.cwd);
   if (projectTag) tags.push(projectTag);
+  const legacyTag = legacyProjectTagFromCwd(input.cwd);
+  if (legacyTag && legacyTag !== projectTag) tags.push(legacyTag);
   const session = input.session_id?.trim();
   if (session) tags.push(`session:${session}`);
   return tags;
@@ -700,10 +716,111 @@ function recallTermsFromCwd(cwd: string | undefined): string[] {
   return tokenizeSearchText(basename).filter((term) => !GENERIC_RECALL_TOKENS.has(term));
 }
 
+// T3 Code's "No project" threads run in ~/.t3/scratch/<date-slug>: personal errands, not a repo.
+export const SCRATCH_PROJECT = "personal";
+
+// The project a folder belongs to: the git repository it sits in (a worktree counts as its main repository, a
+// subfolder as its repo), else the folder's own name. Works on the physical path (symlinks resolved) and stops below
+// the home folder, which may be a dotfiles repo.
+export function projectNameFromCwd(cwd: string): string {
+  const given = path.resolve(cwd.trim());
+  if (SCRATCH_PATH.test(given)) return SCRATCH_PROJECT;
+  let start = given;
+  try {
+    start = realpathSync(given);
+  } catch {
+    // a folder that's gone: use the path as given
+  }
+  if (SCRATCH_PATH.test(start)) return SCRATCH_PROJECT;
+  const home = path.resolve(os.homedir());
+  let dir = start;
+  for (let depth = 0; depth < 40 && dir !== home; depth += 1) {
+    const found = repositoryNameAt(dir);
+    if (found) return found;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.basename(start);
+}
+
+const SCRATCH_PATH = /[\\/]\.t3[\\/]scratch(?:[\\/]|$)/;
+const GIT_FILE_LIMIT = 4_096;
+
+// `.git` as a folder: this is the repo. As a file (worktree, submodule, --separate-git-dir), read a bounded header:
+// a worktree's gitdir is <common>/worktrees/<name> with a `commondir` file; its main checkout is the common dir's
+// parent when that is a `.git` folder, else the common dir's own name without `.git`.
+function repositoryNameAt(dir: string): string | undefined {
+  const dotGit = path.join(dir, ".git");
+  let stat;
+  try {
+    stat = lstatSync(dotGit);
+  } catch {
+    return undefined;
+  }
+  if (stat.isDirectory()) return path.basename(dir);
+  if (!stat.isFile()) return path.basename(dir);
+  const gitdirLine = readHead(dotGit)?.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  if (!gitdirLine) return path.basename(dir);
+  const gitdir = path.resolve(dir, gitdirLine);
+  const commondirLine = readHead(path.join(gitdir, "commondir"))?.trim().split(/\r?\n/)[0];
+  if (!commondirLine) {
+    // A submodule is its own repo under its folder name. A --separate-git-dir checkout is named after its git dir,
+    // the same name its linked worktrees resolve to below.
+    if (/[\\/]modules[\\/]/.test(gitdir)) return path.basename(dir);
+    return gitDirName(gitdir) || path.basename(dir);
+  }
+  return gitDirName(path.resolve(gitdir, commondirLine)) || path.basename(dir);
+}
+
+// A repository's name from its git dir: the parent folder of a `.git` folder, else the dir's own name without `.git`.
+function gitDirName(gitDir: string): string {
+  if (path.basename(gitDir) === ".git") return path.basename(path.dirname(gitDir));
+  return path.basename(gitDir).replace(/\.git$/i, "");
+}
+
+function readHead(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(GIT_FILE_LIMIT);
+    const read = readSync(fd, buffer, 0, GIT_FILE_LIMIT, 0);
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+// The tag older captures used (the folder's own name), so lookups still find conclusions tagged that way. Only for a
+// checkout's own root (a worktree named apart from its repo): a subfolder's name ("reports", "src") is shared by
+// unrelated repos, and its old tag would pull their facts in.
+export function legacyProjectTagFromCwd(cwd: string | undefined): string | undefined {
+  if (!cwd?.trim()) return undefined;
+  const given = path.resolve(cwd.trim());
+  let real = given;
+  try {
+    real = realpathSync(given);
+  } catch {
+    return undefined;
+  }
+  try {
+    lstatSync(path.join(real, ".git"));
+  } catch {
+    return undefined;
+  }
+  return projectTagFromName(path.basename(given));
+}
+
 export function projectTagFromCwd(cwd: string | undefined): string | undefined {
   if (!cwd?.trim()) return undefined;
-  const project = path
-    .basename(cwd.trim())
+  return projectTagFromName(projectNameFromCwd(cwd));
+}
+
+function projectTagFromName(name: string): string | undefined {
+  const project = name
     .toLowerCase()
     .replace(/[^a-z0-9_.-]+/g, "-")
     .replace(/^-+|-+$/g, "");

@@ -36,6 +36,12 @@ try {
   const records = await store.all();
   assert.equal(records.some((record) => record.tags.includes("role-user")), true);
   assert.equal(records.some((record) => record.tags.includes("role-assistant")), true);
+  assert.equal(records.every((record) => record.tags.includes("harness:portable")), true, "portable captures name their harness");
+
+  const claude = runHook("before-agent", { session_id: "claude-session", cwd, prompt: "Remember the Claude hook decision." }, ["--client=claude-code"]);
+  assert.equal(claude.status, 0, claude.stderr);
+  const claudeRecord = (await store.all()).find((record) => record.tags.includes("session:claude-session"));
+  assert.equal(claudeRecord?.tags.includes("harness:claude-code"), true, "Claude Code captures are tagged as Claude Code, not Codex");
 
   await store.add({
     id: "portable-recall",
@@ -57,8 +63,8 @@ try {
   await rm(storeDir, { recursive: true, force: true });
 }
 
-function runHook(event, input) {
-  return spawnSync(process.execPath, ["dist/index.js", "hook", event], {
+function runHook(event, input, args = []) {
+  return spawnSync(process.execPath, ["dist/index.js", "hook", event, ...args], {
     cwd: process.cwd(),
     env,
     input: JSON.stringify(input),

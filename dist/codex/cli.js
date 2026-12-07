@@ -1,6 +1,6 @@
 import { loadConfig } from "../config.js";
 import { PathmarkStore, closeOpenStores } from "../store.js";
-import { observe, prompt, recall, writeback } from "./capture.js";
+import { observe, prompt, recall, setCaptureHarness, writeback } from "./capture.js";
 import { installPathmarkMcp, pathmarkMcpStatus, removePathmarkMcp } from "./config-file.js";
 import { hookStatus, installPathmarkHooks, uninstallPathmarkHooks } from "./hooks.js";
 const USAGE = "Usage: pathmark codex <install|uninstall|status|recall|prompt|observe|writeback>";
@@ -34,6 +34,7 @@ async function runHook(command) {
         const input = await readHookInput();
         if (!input)
             return;
+        setCaptureHarness("codex");
         const output = command === "recall"
             ? await recall(input)
             : command === "prompt"

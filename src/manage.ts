@@ -4,6 +4,7 @@ import path from "node:path";
 import { auditMemory } from "./audit.js";
 import { consolidateMemory } from "./consolidate.js";
 import { dreamMemory } from "./dream.js";
+import { reviewPending } from "./review.js";
 import { recordRecallFeedback } from "./feedback.js";
 import { loadConfig } from "./config.js";
 import { answerMemory } from "./memory-query.js";
@@ -106,6 +107,31 @@ export async function runManagementCommand(command: string, args: string[]): Pro
     if (Array.isArray(result.projects) && result.projects.some((project) => (project as { errors?: unknown[] }).errors?.length)) {
       process.exitCode = 1;
     }
+    return;
+  }
+  if (command === "review") {
+    // review scopes by --project and --namespace only; any other filter would be ignored and widen an --apply run.
+    // Values only as --name=value: a bare `--namespace client-b` would silently review the unnamespaced set instead.
+    const unsupported = [
+      ...[...options.values.keys()].filter((key) => !["max", "batch-size", "project", "namespace"].includes(key)).map((key) => `--${key}`),
+      ...[...options.flags].filter((flag) => flag !== "apply").map((flag) => `--${flag}`),
+      ...[...options.values.entries()].filter(([, values]) => values.some((value) => !value.trim())).map(([key]) => `--${key}=`),
+      ...options.positionals,
+    ];
+    if (unsupported.length > 0) {
+      console.error(`pathmark review: unsupported argument ${unsupported.join(", ")} (options: --apply, --max=N, --batch-size=N, --project=NAME, --namespace=NAME)`);
+      process.exitCode = 2;
+      return;
+    }
+    const result = await reviewPending(store, config, {
+      apply: options.flags.has("apply"),
+      max: numberOption(options, "max", 100),
+      batchSize: numberOption(options, "batch-size", 8),
+      projects: options.values.get("project"),
+      namespace: option(options, "namespace"),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (Array.isArray(result.errors) && result.errors.length > 0) process.exitCode = 1;
     return;
   }
   if (command === "audit") {
