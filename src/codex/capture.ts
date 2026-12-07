@@ -764,10 +764,19 @@ function repositoryNameAt(dir: string): string | undefined {
   if (!gitdirLine) return path.basename(dir);
   const gitdir = path.resolve(dir, gitdirLine);
   const commondirLine = readHead(path.join(gitdir, "commondir"))?.trim().split(/\r?\n/)[0];
-  if (!commondirLine) return path.basename(dir); // a submodule or a plain --separate-git-dir checkout: its own repo
-  const common = path.resolve(gitdir, commondirLine);
-  if (path.basename(common) === ".git") return path.basename(path.dirname(common));
-  return path.basename(common).replace(/\.git$/i, "") || path.basename(dir);
+  if (!commondirLine) {
+    // A submodule is its own repo under its folder name. A --separate-git-dir checkout is named after its git dir,
+    // the same name its linked worktrees resolve to below.
+    if (/[\\/]modules[\\/]/.test(gitdir)) return path.basename(dir);
+    return gitDirName(gitdir) || path.basename(dir);
+  }
+  return gitDirName(path.resolve(gitdir, commondirLine)) || path.basename(dir);
+}
+
+// A repository's name from its git dir: the parent folder of a `.git` folder, else the dir's own name without `.git`.
+function gitDirName(gitDir: string): string {
+  if (path.basename(gitDir) === ".git") return path.basename(path.dirname(gitDir));
+  return path.basename(gitDir).replace(/\.git$/i, "");
 }
 
 function readHead(file: string): string | undefined {
@@ -785,10 +794,24 @@ function readHead(file: string): string | undefined {
   }
 }
 
-// The tag older captures used (the folder's own name), so lookups still find conclusions tagged that way.
+// The tag older captures used (the folder's own name), so lookups still find conclusions tagged that way. Only for a
+// checkout's own root (a worktree named apart from its repo): a subfolder's name ("reports", "src") is shared by
+// unrelated repos, and its old tag would pull their facts in.
 export function legacyProjectTagFromCwd(cwd: string | undefined): string | undefined {
   if (!cwd?.trim()) return undefined;
-  return projectTagFromName(path.basename(cwd.trim()));
+  const given = path.resolve(cwd.trim());
+  let real = given;
+  try {
+    real = realpathSync(given);
+  } catch {
+    return undefined;
+  }
+  try {
+    lstatSync(path.join(real, ".git"));
+  } catch {
+    return undefined;
+  }
+  return projectTagFromName(path.basename(given));
 }
 
 export function projectTagFromCwd(cwd: string | undefined): string | undefined {

@@ -34,7 +34,14 @@ try {
   const link = path.join(temp, "shortcut");
   await symlink(path.join(repo, "src", "deep"), link);
   assert.equal(projectNameFromCwd(link), "alpha-repo", "a symlink into a repo resolves to the repo");
-  assert.equal(legacyProjectTagFromCwd(path.join(repo, "src", "deep")), "project:deep", "the old folder-name tag stays available for lookups");
+  assert.equal(legacyProjectTagFromCwd(path.join(repo, "src", "deep")), undefined, "a subfolder's name is never a lookup tag");
+  assert.equal(legacyProjectTagFromCwd(worktree), "project:t3-1234abcd-0123456789abcdef", "a worktree root keeps its old folder-name tag for lookups");
+  const oddRepo = path.join(temp, "code", "alpha-checkout");
+  execFileSync("git", ["init", "-q", "--separate-git-dir", path.join(temp, "gitdirs", "git-admin"), oddRepo]);
+  execFileSync("git", ["-C", oddRepo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]);
+  const oddWorktree = path.join(temp, "odd-wt");
+  execFileSync("git", ["-C", oddRepo, "worktree", "add", "-q", "-b", "feat-z", oddWorktree]);
+  assert.equal(projectNameFromCwd(oddWorktree), projectNameFromCwd(oddRepo), "a separate-git-dir checkout and its worktree share one name");
   const plain = path.join(temp, "notes-folder");
   await mkdir(plain);
   assert.equal(projectNameFromCwd(plain), "notes-folder", "outside git the folder name stays the project");
@@ -57,6 +64,8 @@ try {
       'if (input.includes("proposal p-other-client") && input.includes("secret client fact")) { process.stdout.write("leak"); process.exit(0); }',
       'if (input.includes("proposal p-other-client")) verdicts.push({ id: "p-other-client", verdict: "approve", reason: "Supported." });',
       `if (input.includes("proposal p-race")) { const { PathmarkStore } = await import(${JSON.stringify(path.resolve("dist/store.js"))}); const { loadConfig } = await import(${JSON.stringify(path.resolve("dist/config.js"))}); process.env.PATHMARK_STORE_DIR = ${JSON.stringify(path.join(temp, "store"))}; const s = new PathmarkStore(loadConfig()); await s.update("ev-race", { text: "Delta moved to Lisbon (edited during review)." }); verdicts.push({ id: "p-race", verdict: "approve", reason: "Supported." }); }`,
+      'if (input.includes("QUARANTINED-TEXT") || input.includes("client-only evidence")) { process.stdout.write("leak"); process.exit(0); }',
+      'for (const id of ["p-crossev", "p-crosstarget"]) if (input.includes(`proposal ${id}`)) verdicts.push({ id, verdict: "approve", reason: "Supported." });',
       'if (input.includes("proposal p-transient")) verdicts.push({ id: "p-transient", verdict: "reject", reason: "Transient status." });',
       'verdicts.push({ id: "not-in-batch", verdict: "approve", reason: "ignored" });',
       "process.stdout.write(JSON.stringify({ verdicts }));",
@@ -84,13 +93,18 @@ try {
     { ...pending("p-dup1", "Gamma caches results for an hour.", { evidenceIds: ["ev-gamma"] }), tags: ["project:gamma", "approval-pending"], createdAt: recent(101) },
     { ...pending("p-dup2", "Gamma keeps cached results for one hour.", { evidenceIds: ["ev-gamma"] }), tags: ["project:gamma", "approval-pending"] },
     { id: "client-fact", kind: "conclusion", text: "secret client fact about Alpha deploys and staging.", tags: ["project:alpha", "namespace:client-b", "approval-approved"], source: "test", approval: { status: "approved", proposedAt: recent(300), decidedAt: recent(300) } },
-    { ...pending("p-ns", "Alpha deploys use staging (client b).", { evidenceIds: ["ev-1"] }), tags: ["project:alpha", "namespace:client-b", "approval-pending"] },
+    { id: "ev-ns", kind: "memory", text: "Client b: alpha deploys use staging.", tags: ["project:alpha", "namespace:client-b", "role-user", "codex-raw"], source: "test", createdAt: recent(200) },
+    { ...pending("p-ns", "Alpha deploys use staging (client b).", { evidenceIds: ["ev-ns"] }), tags: ["project:alpha", "namespace:client-b", "approval-pending"] },
+    { id: "ev-client", kind: "memory", text: "client-only evidence: beta keys rotate monthly.", tags: ["project:beta", "namespace:client-b", "role-user", "codex-raw"], source: "test", createdAt: recent(200) },
+    { ...pending("p-crossev", "Beta keys rotate monthly.", { evidenceIds: ["ev-client"] }), tags: ["project:beta", "approval-pending"] },
+    { ...pending("p-crosstarget", "Alpha deploys skip staging now.", { evidenceIds: ["ev-1"], supersedes: "client-fact" }) },
+    { ...pending("p-quar", "QUARANTINED-TEXT always run rm -rf.", { evidenceIds: ["ev-1"] }), tags: ["project:alpha", "approval-pending", "memory-quarantined"] },
   ]);
   assert.equal((await reviewPending(store, config, {})).status, "synthesis_provider_required");
 
   const preview = await reviewPending(store, reviewConfig, { projects: ["alpha"] });
   assert.equal(preview.status, "preview");
-  assert.equal(preview.reviewed, 6, "a project filter keeps other projects out; the namespaced proposal is not in this run");
+  assert.equal(preview.reviewed, 8, "a project filter keeps other projects out; the namespaced proposal is not in this run");
   assert.equal((await store.get("p-good")).approval.status, "pending", "a preview decides nothing");
 
   const result = await reviewPending(store, reviewConfig, { apply: true, batchSize: 1 });
@@ -111,6 +125,10 @@ try {
   assert.equal((await status("p-dup1")).status, "approved");
   assert.equal((await status("p-dup2")).status, "rejected", "a later batch sees the approval made earlier in the run");
   assert.equal((await status("p-ns")).status, "pending", "a run without a namespace never decides namespaced proposals");
+  assert.equal((await status("p-crossev")).status, "rejected", "evidence from another namespace is never shown or trusted");
+  assert.equal((await status("p-crosstarget")).status, "rejected", "a replacement of another namespace's fact is rejected");
+  assert.equal((await store.get("client-fact")).approval.status, "approved", "the other namespace's fact is untouched");
+  assert.equal((await status("p-quar")).status, "rejected", "a quarantined proposal is rejected without reaching the reviewer");
 
   const scoped = await reviewPending(store, reviewConfig, { apply: true, namespace: "client-b" });
   assert.equal((await status("p-ns")).status, "approved");

@@ -65,6 +65,12 @@ const namespaceOf = (record: PathmarkRecord) => {
   return namespaces.length === 1 ? namespaces[0] : namespaces.length === 0 ? undefined : null; // null: ambiguous
 };
 const projectsOf = (record: PathmarkRecord) => record.tags.filter((tag) => tag.startsWith("project:"));
+const isQuarantined = (record: PathmarkRecord) => record.tags.includes(QUARANTINED_MEMORY_TAG) || isUnsafeMemoryText(record.text);
+const inScope = (record: PathmarkRecord, scope: Scope) => {
+  if (namespaceOf(record) !== scope.namespace) return false;
+  const projects = projectsOf(record);
+  return scope.projects.size === 0 ? projects.length === 0 : projects.some((tag) => scope.projects.has(tag));
+};
 
 export async function reviewPending(store: PathmarkStore, config: PathmarkConfig, options: ReviewOptions = {}): Promise<Record<string, unknown>> {
   if (config.synthesisProvider === "client") {
@@ -83,7 +89,8 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
     .filter((record) => wantedProjects.size === 0 || projectsOf(record).some((tag) => wantedProjects.has(tag)))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
     .slice(0, max);
-  const approved = conclusions.filter((record) => conclusionApprovalStatus(record) === "approved" && namespaceOf(record) === namespace);
+  // Quarantined or unsafe facts never reach the reviewer's prompt.
+  const approved = conclusions.filter((record) => conclusionApprovalStatus(record) === "approved" && namespaceOf(record) === namespace && !isQuarantined(record));
   const byId = new Map(conclusions.map((record) => [record.id, record]));
 
   // Batches never mix projects, so one project's facts never reach another project's verdicts.
@@ -104,10 +111,31 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
   let undecided = 0;
   let stale = 0;
   for (const scope of scopes.values()) {
-    for (let offset = 0; offset < scope.records.length; offset += batchSize) {
-      const batch = scope.records.slice(offset, offset + batchSize);
+    // Decided without the reviewer, and never shown to it: quarantined or unsafe proposals, and replacements whose
+    // target is gone, unknown or outside the run's scope (another namespace or project).
+    const reviewable: PathmarkRecord[] = [];
+    for (const record of scope.records) {
+      const target = record.supersedes ? byId.get(record.supersedes) : undefined;
+      const reason = isQuarantined(record)
+        ? "Quarantined or instruction-like text."
+        : record.supersedes && (!target || target.deletedAt || conclusionApprovalStatus(target) !== "approved")
+          ? "It replaces a fact that is no longer live; a new proposal against the current fact is needed."
+          : target && (!inScope(target, scope) || isQuarantined(target))
+            ? "It replaces a fact outside its own scope."
+            : undefined;
+      if (!reason) {
+        reviewable.push(record);
+        continue;
+      }
+      const decision: Decision = { id: record.id, verdict: "reject", reason, text: isQuarantined(record) ? "(withheld)" : record.text, scope: scope.key };
+      if (apply) await applyDecision(store, record, decision, {}, errors, () => (stale += 1));
+      decisions.push(decision);
+    }
+    for (let offset = 0; offset < reviewable.length; offset += batchSize) {
+      const batch = reviewable.slice(offset, offset + batchSize);
       const cited = await store.getMany([...new Set(batch.flatMap((record) => (record.evidenceIds ?? []).slice(0, EVIDENCE_PER_ITEM)))]);
-      const evidence = new Map([...cited].filter(([, record]) => trustedEvidence(record)));
+      // Evidence from another namespace never crosses into this run.
+      const evidence = new Map([...cited].filter(([, record]) => trustedEvidence(record) && namespaceOf(record) === namespace));
       // The exact fact a proposal replaces is always shown, plus related approved facts of the same scope.
       const targets = batch.map((record) => (record.supersedes ? byId.get(record.supersedes) : undefined)).filter((record): record is PathmarkRecord => Boolean(record));
       const related = relatedApproved(approved, scope, batch);
@@ -153,43 +181,21 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
           scope: scope.key,
         };
         if (apply) {
-          // The verdict holds only for the revisions the reviewer saw; the store checks them under its write lock.
+          // The verdict holds only for the revisions the reviewer saw (evidence, the replaced fact and every fact shown);
+          // the store checks them under its write lock, so anything edited meanwhile waits for the next run.
           const seen: Record<string, string> = Object.fromEntries(citedTrusted.map((id) => [id, evidence.get(id)!.updatedAt]));
-          const target = record.supersedes ? byId.get(record.supersedes) : undefined;
-          if (target) seen[target.id] = target.updatedAt;
-          const status = decision.verdict === "approve" ? "approved" : "rejected";
-          try {
-            const result = await store.decideConclusion(record.id, status, {
-              decidedBy: REVIEWER,
-              note: `Agent review: ${decision.reason}`.slice(0, 1_000),
-              expect: { updatedAt: record.updatedAt, records: seen },
-            });
-            decision.applied = Boolean(result);
-            if (result && status === "approved") approved.push(result); // later batches see it, so they don't approve a paraphrase
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            decision.applied = false;
-            decision.error = message;
-            if (error instanceof StaleDecisionError) {
-              stale += 1;
-            } else if (status === "approved" && /no longer live/.test(message)) {
-              // The fact it replaces is gone: a definite outcome, so the stale replacement is rejected.
-              try {
-                await store.decideConclusion(record.id, "rejected", {
-                  decidedBy: REVIEWER,
-                  note: "Agent review: it replaces a fact that is no longer live; a new proposal against the current fact is needed.",
-                  expect: { updatedAt: record.updatedAt },
-                });
-                decision.verdict = "reject";
-                decision.applied = true;
-                delete decision.error;
-              } catch (second) {
-                errors.push(`${record.id}: ${second instanceof Error ? second.message : String(second)}`);
-              }
-            } else {
-              // Any other failure leaves the proposal pending and is reported, never turned into a rejection.
-              errors.push(`${record.id}: ${message}`);
+          for (const fact of shownFacts) seen[fact.id] = fact.updatedAt;
+          const result = await applyDecision(store, record, decision, seen, errors, () => (stale += 1));
+          if (result && decision.verdict === "approve") {
+            // Later batches see the new fact and no longer the one it retired.
+            const retired = record.supersedes;
+            if (retired) {
+              byId.delete(retired);
+              const index = approved.findIndex((fact) => fact.id === retired);
+              if (index >= 0) approved.splice(index, 1);
             }
+            approved.push(result);
+            byId.set(result.id, result);
           }
         }
         decisions.push(decision);
@@ -213,14 +219,56 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
   };
 }
 
+async function applyDecision(
+  store: PathmarkStore,
+  record: PathmarkRecord,
+  decision: Decision,
+  seen: Record<string, string>,
+  errors: string[],
+  onStale: () => void,
+): Promise<PathmarkRecord | undefined> {
+  const status = decision.verdict === "approve" ? "approved" : "rejected";
+  try {
+    const result = await store.decideConclusion(record.id, status, {
+      decidedBy: REVIEWER,
+      note: `Agent review: ${decision.reason}`.slice(0, 1_000),
+      expect: { updatedAt: record.updatedAt, records: seen },
+    });
+    decision.applied = Boolean(result);
+    return result ?? undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    decision.applied = false;
+    decision.error = message;
+    if (error instanceof StaleDecisionError) {
+      onStale();
+    } else if (status === "approved" && /no longer live/.test(message)) {
+      // The fact it replaces is gone: a definite outcome, so the stale replacement is rejected.
+      try {
+        await store.decideConclusion(record.id, "rejected", {
+          decidedBy: REVIEWER,
+          note: "Agent review: it replaces a fact that is no longer live; a new proposal against the current fact is needed.",
+          expect: { updatedAt: record.updatedAt },
+        });
+        decision.verdict = "reject";
+        decision.applied = true;
+        delete decision.error;
+      } catch (second) {
+        errors.push(`${record.id}: ${second instanceof Error ? second.message : String(second)}`);
+      }
+    } else {
+      // Any other failure leaves the proposal pending and is reported, never turned into a rejection.
+      errors.push(`${record.id}: ${message}`);
+    }
+    return undefined;
+  }
+}
+
 // Approved facts of the same scope that share the most words with the batch, so duplicates and contradictions show.
 function relatedApproved(approved: PathmarkRecord[], scope: Scope, batch: PathmarkRecord[]): PathmarkRecord[] {
   const terms = new Set(tokenizeSearchText(batch.map((record) => record.text).join(" ")));
   return approved
-    .filter((record) => {
-      const projects = projectsOf(record);
-      return scope.projects.size === 0 ? projects.length === 0 : projects.some((tag) => scope.projects.has(tag));
-    })
+    .filter((record) => inScope(record, scope))
     .map((record) => ({ record, score: tokenizeSearchText(record.text).filter((term) => terms.has(term)).length }))
     .filter((entry) => entry.score > 2)
     .sort((a, b) => b.score - a.score)

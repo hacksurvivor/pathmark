@@ -110,6 +110,13 @@ export async function runManagementCommand(command: string, args: string[]): Pro
     return;
   }
   if (command === "review") {
+    // review scopes by --project and --namespace only; any other filter would be ignored and widen an --apply run.
+    const unsupported = [...options.values.keys()].filter((key) => !["max", "batch-size", "project", "namespace"].includes(key));
+    if (unsupported.length > 0) {
+      console.error(`pathmark review: unsupported option ${unsupported.map((key) => `--${key}`).join(", ")} (use --project or --namespace)`);
+      process.exitCode = 2;
+      return;
+    }
     const result = await reviewPending(store, config, {
       apply: options.flags.has("apply"),
       max: numberOption(options, "max", 100),
