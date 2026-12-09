@@ -13,7 +13,7 @@ export interface CodexHookInput {
     duration_ms?: number;
     timestamp?: string;
 }
-export type CaptureHarness = "claude-code" | "codex" | "portable";
+export type CaptureHarness = "claude-code" | "codex" | "antigravity" | "portable";
 export declare function setCaptureHarness(harness: CaptureHarness): void;
 export declare function recall(input: CodexHookInput): Promise<string>;
 export declare function prompt(input: CodexHookInput): Promise<string>;

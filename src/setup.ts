@@ -8,6 +8,7 @@ type SetupTarget =
   | "cursor"
   | "opencode"
   | "gemini-cli"
+  | "antigravity"
   | "generic"
   | "openai-compatible"
   | "command";
@@ -33,6 +34,8 @@ const TARGET_ALIASES: Record<string, SetupTarget> = {
   "open-code": "opencode",
   gemini: "gemini-cli",
   "gemini-cli": "gemini-cli",
+  antigravity: "antigravity",
+  agy: "antigravity",
   generic: "generic",
   mcp: "generic",
   "openai-compatible": "openai-compatible",
@@ -52,6 +55,7 @@ const TARGETS = [
   "cursor",
   "opencode",
   "gemini-cli",
+  "antigravity",
   "generic",
   "openai-compatible",
   "command",
@@ -241,6 +245,55 @@ function setupGuide(target: SetupTarget): SetupGuide {
         "Place this in the Gemini CLI settings file that defines MCP servers.",
         "The generated hook entries enable automatic prompt, response, and compact tool capture.",
         "Call recall_memory before answering when you want the visible memory trace.",
+      ],
+    };
+  }
+
+  if (target === "antigravity") {
+    return {
+      target,
+      title: "Antigravity (agy)",
+      summary: "Register Pathmark as a global MCP server and lifecycle hook set in ~/.gemini/config/ for Antigravity.",
+      config: {
+        mcp_config: {
+          mcpServers: {
+            pathmark: {
+              command: "pathmark",
+              args: [],
+              env,
+            },
+          },
+        },
+        hooks: {
+          pathmark: {
+            SessionStart: [
+              {
+                type: "command",
+                command: "pathmark hook session-start --client=antigravity",
+                timeout: 30,
+              },
+            ],
+            PreInvocation: [
+              {
+                type: "command",
+                command: "pathmark hook before-agent --client=antigravity",
+                timeout: 20,
+              },
+            ],
+            Stop: [
+              {
+                type: "command",
+                command: "pathmark hook after-agent --client=antigravity",
+                timeout: 20,
+              },
+            ],
+          },
+        },
+      },
+      notes: [
+        "Place mcp_config in ~/.gemini/config/mcp_config.json and hooks in ~/.gemini/config/hooks.json (or inside your T3 Code Antigravity provider config dir).",
+        "PreInvocation automatically ignores invocationNum > 0 so prompt capture runs once per user turn.",
+        "Use the same PATHMARK_STORE_DIR as Claude Code and Codex to share one canonical store across harnesses.",
       ],
     };
   }

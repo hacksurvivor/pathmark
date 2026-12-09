@@ -2,12 +2,42 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PathmarkConfig, SearchResult } from "./types.js";
+import type { PathmarkConfig, PathmarkSynthesisProvider, SearchResult } from "./types.js";
+
+type ActiveSynthesisProvider = Exclude<PathmarkSynthesisProvider, "client">;
+
+export class SynthesisUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SynthesisUnavailableError";
+  }
+}
+
+const PROVIDER_UNAVAILABLE_PATTERNS = [
+  /weekly limit/i,
+  /rate limit/i,
+  /quota/i,
+  /\b429\b/,
+  /not signed in/i,
+  /please sign in/i,
+  /unauthorized/i,
+  /\b401\b/,
+  /enoent/i,
+  /not found/i,
+  /hit your .*limit/i,
+  /usage limit/i,
+];
+
+export function isProviderUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return PROVIDER_UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(message));
+}
 
 export async function synthesizeWithCommand(input: {
   config: PathmarkConfig;
   question: string;
   context: SearchResult[];
+  disabledProviders?: Set<string>;
 }): Promise<string | undefined> {
   if (input.config.synthesisProvider === "client") return undefined;
 
@@ -31,20 +61,51 @@ export async function synthesizeWithCommand(input: {
     }),
   ].join("\n");
 
-  if (input.config.synthesisProvider === "codex") {
-    return runCodex(input.config, prompt);
+  const chain: ActiveSynthesisProvider[] = [
+    input.config.synthesisProvider,
+    ...(input.config.synthesisFallbacks ?? []).filter((provider) => provider !== input.config.synthesisProvider),
+  ];
+  const disabled = input.disabledProviders;
+  const active = disabled ? chain.filter((provider) => !disabled.has(provider)) : chain;
+  if (active.length === 0) {
+    throw new SynthesisUnavailableError(`All configured synthesis providers are unavailable (${chain.join(", ")})`);
   }
 
-  if (input.config.synthesisProvider === "claude") {
-    return runClaude(input.config, prompt);
+  const errors: string[] = [];
+  let unavailableCount = 0;
+  for (const provider of active) {
+    try {
+      const answer = await runSynthesisProvider(provider, input.config, input.question, prompt);
+      if (answer !== undefined) return answer;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push(chain.length > 1 ? `[${provider}] ${detail}` : detail);
+      if (isProviderUnavailableError(error)) {
+        unavailableCount += 1;
+        disabled?.add(provider);
+      }
+    }
   }
-
-  if (input.config.synthesisProvider === "openai-compatible") {
-    return runOpenAiCompatible(input.config, input.question, prompt);
+  const combined = errors.join("; ");
+  if (unavailableCount === active.length && active.length > 0) {
+    throw new SynthesisUnavailableError(combined);
   }
+  if (errors.length > 0) throw new Error(combined);
+  return undefined;
+}
 
-  if (!input.config.chatCommand) return undefined;
-  return runShellCommand(input.config.chatCommand, prompt, input.config.chatTimeoutMs);
+async function runSynthesisProvider(
+  provider: ActiveSynthesisProvider,
+  config: PathmarkConfig,
+  question: string,
+  prompt: string,
+): Promise<string | undefined> {
+  if (provider === "codex") return runCodex(config, prompt);
+  if (provider === "claude") return runClaude(config, prompt);
+  if (provider === "antigravity") return runAntigravity(config, prompt);
+  if (provider === "openai-compatible") return runOpenAiCompatible(config, question, prompt);
+  if (!config.chatCommand) return undefined;
+  return runShellCommand(config.chatCommand, prompt, config.chatTimeoutMs);
 }
 
 async function runCodex(config: PathmarkConfig, prompt: string): Promise<string> {
@@ -132,6 +193,51 @@ function claudeFailureDetail(stdout: string): string | undefined {
 // Claude needs its own auth/provider variables, but never Pathmark's (API keys, export key).
 function withoutPathmarkEnvironment(): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PATHMARK_")));
+}
+
+async function runAntigravity(config: PathmarkConfig, prompt: string): Promise<string> {
+  const isolatedCwd = path.join(os.tmpdir(), "pathmark-agy-synthesis");
+  await mkdir(isolatedCwd, { recursive: true });
+  const timeoutSec = Math.max(10, Math.ceil(config.chatTimeoutMs / 1000));
+  const args = [
+    "--output-format",
+    "json",
+    "--disable-slash-commands",
+    "--effort",
+    "low",
+    "--print-timeout",
+    `${timeoutSec}s`,
+  ];
+  if (config.antigravityModel) args.push("--model", config.antigravityModel);
+  const env = withoutPathmarkEnvironment();
+  if (config.antigravityHome) env.HOME = config.antigravityHome;
+  return await runCommand(
+    config.antigravityCommand ?? "agy",
+    args,
+    prompt,
+    config.chatTimeoutMs,
+    parseAntigravityJsonAnswer,
+    { env, cwd: isolatedCwd, failureDetail: antigravityFailureDetail },
+  );
+}
+
+export function parseAntigravityJsonAnswer(stdout: string): string {
+  const trimmed = stdout.trim();
+  const parsed = JSON.parse(trimmed) as { status?: string; response?: unknown; error?: unknown; message?: unknown };
+  if (parsed.status && parsed.status.toUpperCase() !== "SUCCESS") {
+    throw new Error(`Antigravity synthesis failed: ${String(parsed.error ?? parsed.message ?? parsed.status)}`);
+  }
+  return typeof parsed.response === "string" ? parsed.response.trim() : "";
+}
+
+function antigravityFailureDetail(stdout: string): string | undefined {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as { error?: unknown; message?: unknown; response?: unknown };
+    const value = parsed.error ?? parsed.message ?? parsed.response;
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return stdout.trim().slice(0, 300) || undefined;
+  }
 }
 
 async function runOpenAiCompatible(config: PathmarkConfig, question: string, prompt: string): Promise<string> {

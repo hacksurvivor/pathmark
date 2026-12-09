@@ -27,15 +27,23 @@ function envNonNegativeInt(name, fallback) {
 }
 export function loadConfig() {
     const storeDir = path.resolve(expandHome(envValue("PATHMARK_STORE_DIR", "~/.pathmark/memory")));
+    const { primary, fallbacks } = synthesisProviders();
+    const embedProvider = embeddingProvider();
     return {
         storeDir,
         memoryFile: path.join(storeDir, "memory.jsonl"),
-        synthesisProvider: synthesisProvider(),
+        synthesisProvider: primary,
+        ...(fallbacks.length > 0 ? { synthesisFallbacks: fallbacks } : {}),
         chatCommand: process.env.PATHMARK_CHAT_COMMAND,
         codexCommand: process.env.PATHMARK_CODEX_COMMAND ?? "codex",
         codexModel: process.env.PATHMARK_CODEX_MODEL,
         claudeCommand: process.env.PATHMARK_CLAUDE_COMMAND ?? "claude",
         claudeModel: process.env.PATHMARK_CLAUDE_MODEL,
+        antigravityCommand: process.env.PATHMARK_ANTIGRAVITY_COMMAND ?? "agy",
+        antigravityModel: process.env.PATHMARK_ANTIGRAVITY_MODEL,
+        antigravityHome: process.env.PATHMARK_ANTIGRAVITY_HOME?.trim()
+            ? path.resolve(expandHome(process.env.PATHMARK_ANTIGRAVITY_HOME.trim()))
+            : undefined,
         openaiBaseUrl: process.env.PATHMARK_OPENAI_BASE_URL ?? "https://api.openai.com/v1",
         openaiApiKey: process.env.PATHMARK_OPENAI_API_KEY,
         openaiModel: process.env.PATHMARK_OPENAI_MODEL,
@@ -60,17 +68,76 @@ export function loadConfig() {
         rerankCommand: process.env.PATHMARK_RERANK_COMMAND?.trim() || undefined,
         hybridCandidateLimit: Math.max(10, Math.min(envNonNegativeInt("PATHMARK_HYBRID_CANDIDATES", 500), 2_000)),
         retrievalTimeoutMs: envNonNegativeInt("PATHMARK_RETRIEVAL_TIMEOUT_MS", 30_000),
+        embeddingProvider: embedProvider,
+        embeddingUrl: process.env.PATHMARK_EMBEDDING_URL?.trim() ||
+            (embedProvider === "ollama" ? "http://127.0.0.1:11434" : embedProvider === "openai-compatible" ? "http://127.0.0.1:8787/v1" : undefined),
+        embeddingModel: process.env.PATHMARK_EMBEDDING_MODEL?.trim() || undefined,
+        embeddingApiKey: process.env.PATHMARK_EMBEDDING_API_KEY?.trim() || undefined,
+        embeddingCommand: process.env.PATHMARK_EMBEDDING_COMMAND?.trim() || undefined,
+        embeddingTimeoutMs: Math.max(250, envNonNegativeInt("PATHMARK_EMBEDDING_TIMEOUT_MS", 5_000)),
         exportEncryptionKey: process.env.PATHMARK_EXPORT_KEY,
     };
 }
-function synthesisProvider() {
-    const value = process.env.PATHMARK_SYNTHESIS_PROVIDER;
-    if (value === "command" || value === "codex" || value === "claude" || value === "openai-compatible")
+const ACTIVE_PROVIDERS = new Set([
+    "command",
+    "codex",
+    "claude",
+    "antigravity",
+    "openai-compatible",
+]);
+function parseProviderToken(raw) {
+    const token = raw.trim().toLowerCase();
+    if (token === "agy")
+        return "antigravity";
+    return ACTIVE_PROVIDERS.has(token)
+        ? token
+        : undefined;
+}
+function synthesisProviders() {
+    const rawPrimary = process.env.PATHMARK_SYNTHESIS_PROVIDER?.trim() ?? "";
+    const rawFallbacks = process.env.PATHMARK_SYNTHESIS_FALLBACKS?.trim() ?? "";
+    const primaryParts = rawPrimary
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+    const explicitFallbacks = rawFallbacks
+        .split(",")
+        .map(parseProviderToken)
+        .filter((token) => Boolean(token));
+    if (primaryParts.length > 0) {
+        if (primaryParts.length === 1 && primaryParts[0].toLowerCase() === "client") {
+            return { primary: "client", fallbacks: [] };
+        }
+        const parsed = primaryParts
+            .map(parseProviderToken)
+            .filter((token) => Boolean(token));
+        if (parsed.length > 0) {
+            const [first, ...rest] = parsed;
+            const seen = new Set([first]);
+            const fallbacks = [];
+            for (const candidate of [...rest, ...explicitFallbacks]) {
+                if (!seen.has(candidate)) {
+                    seen.add(candidate);
+                    fallbacks.push(candidate);
+                }
+            }
+            return { primary: first, fallbacks };
+        }
+    }
+    if (process.env.PATHMARK_OPENAI_API_KEY && process.env.PATHMARK_OPENAI_MODEL) {
+        return { primary: "openai-compatible", fallbacks: explicitFallbacks.filter((item) => item !== "openai-compatible") };
+    }
+    if (process.env.PATHMARK_CHAT_COMMAND) {
+        return { primary: "command", fallbacks: explicitFallbacks.filter((item) => item !== "command") };
+    }
+    return { primary: "client", fallbacks: [] };
+}
+function embeddingProvider() {
+    const value = process.env.PATHMARK_EMBEDDING_PROVIDER?.trim().toLowerCase();
+    if (value === "openai-compatible" || value === "ollama" || value === "command")
         return value;
-    if (process.env.PATHMARK_OPENAI_API_KEY && process.env.PATHMARK_OPENAI_MODEL)
-        return "openai-compatible";
-    if (process.env.PATHMARK_CHAT_COMMAND)
+    if (process.env.PATHMARK_EMBEDDING_COMMAND?.trim())
         return "command";
-    return "client";
+    return undefined;
 }
 //# sourceMappingURL=config.js.map

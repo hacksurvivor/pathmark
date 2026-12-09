@@ -4,9 +4,14 @@ The README keeps the newest user-facing changes at the top. Detailed, immutable 
 
 ## Unreleased
 
+- Antigravity (`agy`) first-class support: `antigravity` synthesis provider, `pathmark hook <event> --client=antigravity` (strict protojson `injectSteps`, `invocationNum` debouncing, `PLANNER_RESPONSE` transcript parsing, `harness:antigravity`), and `pathmark setup antigravity`.
+- Synthesis fallback chain (`PATHMARK_SYNTHESIS_PROVIDER=claude,codex,antigravity` or `PATHMARK_SYNTHESIS_FALLBACKS`) with rate-limit/quota fail-fast in `pathmark dream` and `pathmark review`.
+- Optional hybrid semantic + FTS5 search (`pathmark embed`, SQLite `record_embeddings` + RRF with graceful lexical fallback; supports `openai-compatible`, `ollama`, and `command` embedders).
+- Priority-ranked session-start snapshots (`pinned` and `decision`/`constraint`/`gotcha` facts stay ahead of newer routine history under tight character budgets).
+- `pathmark apply-aliases [--apply]` rewrites legacy `project:<alias>` tags across historical records, and `pathmark compact --apply [--vacuum]` reclaims SQLite freelist space with `VACUUM`.
 - `pathmark review`: an agent reviewer approves or rejects pending conclusions against the evidence they cite, so proposals don't pile up for a person.
 - Capture tags a project by its git repository: a worktree counts as its main repo and a subfolder as its repo; T3 Code scratch threads get `project:personal`.
-- Captures carry `harness:claude-code`, `harness:codex` or `harness:portable`, so Claude Code sessions are no longer indistinguishable from Codex ones.
+- Captures carry `harness:claude-code`, `harness:codex`, `harness:antigravity` or `harness:portable`, so sessions across harnesses stay distinct.
 
 ## Releases
 

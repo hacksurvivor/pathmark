@@ -21,7 +21,24 @@ export interface CompactOptions {
     retentionDays?: number;
     /** Keep tombstones (deleted or superseded records) this many days so a merge can carry the delete to other copies. 0 drops them all. */
     tombstoneDays?: number;
+    /** Force SQLite VACUUM even if no JSONL records were removed. */
+    vacuum?: boolean;
     dryRun?: boolean;
+}
+export interface AliasApplyResult {
+    applied: boolean;
+    updatedRecords: number;
+    aliasesLoaded: number;
+    byAlias: Record<string, number>;
+    backupFile?: string;
+}
+export interface EmbeddingSyncResult {
+    model: string;
+    embedded: number;
+    skipped: number;
+    pruned: number;
+    remaining: number;
+    dryRun: boolean;
 }
 export declare function closeOpenStores(): Promise<void>;
 export declare class PathmarkStore {
@@ -115,6 +132,15 @@ export declare class PathmarkStore {
     diagnose(): Promise<StoreDiagnosis>;
     purge(options: PurgeOptions): Promise<StoreMaintenanceResult>;
     compact(options?: CompactOptions): Promise<StoreMaintenanceResult>;
+    applyAliases(options?: {
+        dryRun?: boolean;
+    }): Promise<AliasApplyResult>;
+    syncEmbeddings(options?: {
+        limit?: number;
+        kind?: PathmarkRecordKind;
+        batchSize?: number;
+        dryRun?: boolean;
+    }): Promise<EmbeddingSyncResult>;
     backup(destination?: string): Promise<string>;
     exportTo(destination: string, options?: {
         tags?: string[];

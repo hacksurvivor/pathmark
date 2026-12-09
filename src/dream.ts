@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { conclusionApprovalStatus } from "./approval.js";
-import { synthesizeWithCommand } from "./chat.js";
+import { synthesizeWithCommand, SynthesisUnavailableError } from "./chat.js";
 import { isConsolidationEvidence } from "./consolidate.js";
 import { projectAliases } from "./aliases.js";
 import { isRelayedMessage, isUnsafeMemoryText, RELAYED_TAG } from "./memory-safety.js";
@@ -120,7 +120,7 @@ export async function dreamMemory(
   if (config.synthesisProvider === "client") {
     return {
       status: "synthesis_provider_required",
-      reason: "A dream runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, command or openai-compatible.",
+      reason: "A dream runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, antigravity, command or openai-compatible.",
     };
   }
 
@@ -168,7 +168,10 @@ export async function dreamMemory(
 
   const conclusions = await store.all({ kind: "conclusion" });
   const results: ProjectResult[] = [];
+  const disabledProviders = new Set<string>();
+  let abortedProviderError: string | undefined;
   for (const scope of queue) {
+    if (abortedProviderError) break;
     const { project, namespace } = scope;
     const result: ProjectResult = { project: scope.key, evidenceReviewed: 0, evidenceLeft: 0, batches: 0, dropped: 0, changes: [], errors: [] };
     // Batches that failed before go first, then oldest first.
@@ -201,9 +204,15 @@ export async function dreamMemory(
           config,
           question: dreamInstructions(project, shownConclusions(existing, batch), batch.map((record) => record.id), maxProposals, now),
           context: batch.map(asSearchResult),
+          disabledProviders,
         });
       } catch (error) {
-        fail(error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        fail(message);
+        if (error instanceof SynthesisUnavailableError) {
+          abortedProviderError = message;
+          break;
+        }
         continue;
       }
       if (answer === undefined) {
@@ -225,7 +234,7 @@ export async function dreamMemory(
         const ownerBacked = ownerWords.length > 0;
         let approve = false;
         if (autoApprove && ownerBacked && candidate.confidence >= AUTO_APPROVE_CONFIDENCE) {
-          const verdict = await ownerWordsSupport(config, candidate.text, ownerWords);
+          const verdict = await ownerWordsSupport(config, candidate.text, ownerWords, disabledProviders);
           if (verdict === "error") {
             verifyFailed = "verification call failed";
             break;
@@ -372,11 +381,19 @@ async function applyCandidate(
     const { record, created } = await store.proposeConclusion({ ...placed(shown), supersedes: shown.id }, { dedupe: true });
     return { ...base, action: created ? "pending" : "duplicate", id: record.id, supersedes: shown.id, previousText: shown.text };
   }
+  // Prevent near-identical pending/approved duplicates within the same project scope.
+  const normalizedCandidate = normalizeForDedupe(candidate.text);
+  const duplicate = [...existing.values()].find((item) => normalizeForDedupe(item.text) === normalizedCandidate);
+  if (duplicate) return { ...base, action: "duplicate", id: duplicate.id };
   // One write: an auto-approved conclusion is never visible as pending, and never replaceable as pending.
   const { record, created } = await store.addRecord({ kind: "conclusion", ...draft, approval }, { dedupe: true });
   if (!created) return { ...base, action: "duplicate", id: record.id };
   existing.set(record.id, record);
   return { ...base, action: approve ? "approved" : "pending", id: record.id };
+}
+
+function normalizeForDedupe(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
 // The user's own words: a prompt captured by the hooks (role-user + codex-raw). MCP writes can't set codex-raw.
@@ -399,6 +416,7 @@ async function ownerWordsSupport(
   config: PathmarkConfig,
   claim: string,
   ownerWords: PathmarkRecord[],
+  disabledProviders?: Set<string>,
 ): Promise<"supported" | "unsupported" | "error"> {
   try {
     const answer = await synthesizeWithCommand({
@@ -410,6 +428,7 @@ async function ownerWordsSupport(
         'Return JSON only: {"supported": true} or {"supported": false}.',
       ].join("\n"),
       context: ownerWords.map(asSearchResult),
+      disabledProviders,
     });
     const parsed = parseJsonObject(answer ?? "");
     if (!isObject(parsed) || typeof parsed.supported !== "boolean") return "error";

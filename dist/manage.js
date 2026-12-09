@@ -19,7 +19,9 @@ const USAGE = [
     "  pathmark dream [--apply] [--project=NAME] [--auto-approve] [--days=N] [--max-projects=N] [--batch-size=N] [--max-batches=N] [--retention-days=N] [--tombstone-days=N] [--no-compact] [--digest=FILE]",
     "  pathmark audit [--days=N] [--namespace=NAME] [--tag=TAG]",
     "  pathmark doctor",
-    "  pathmark compact [--apply] [--retention-days=N] [--tombstone-days=N] [--keep-deleted] [--no-dedupe]",
+    "  pathmark compact [--apply] [--retention-days=N] [--tombstone-days=N] [--keep-deleted] [--no-dedupe] [--vacuum]",
+    "  pathmark apply-aliases [--apply]",
+    "  pathmark embed [--limit=N] [--batch-size=N] [--kind=memory|conclusion] [--dry-run]",
     "  pathmark backup [--output=FILE]",
     "  pathmark export [--output=FILE] [--namespace=NAME] [--tag=TAG] [--kind=memory|conclusion] [--include-deleted] [--encrypted]",
     "  pathmark import FILE [--namespace=NAME] [--dry-run]",
@@ -135,7 +137,26 @@ export async function runManagementCommand(command, args) {
             dropDeleted: !options.flags.has("keep-deleted"),
             retentionDays: numberOption(options, "retention-days", config.retentionDays),
             tombstoneDays: numberOption(options, "tombstone-days", 0),
+            vacuum: options.flags.has("vacuum"),
             dryRun: !options.flags.has("apply"),
+        }), null, 2));
+        return;
+    }
+    if (command === "apply-aliases") {
+        console.log(JSON.stringify(await store.applyAliases({
+            dryRun: !options.flags.has("apply"),
+        }), null, 2));
+        return;
+    }
+    if (command === "embed") {
+        const kind = option(options, "kind");
+        if (kind && kind !== "memory" && kind !== "conclusion")
+            throw new Error("--kind must be memory or conclusion");
+        console.log(JSON.stringify(await store.syncEmbeddings({
+            limit: numberOption(options, "limit", 500),
+            batchSize: numberOption(options, "batch-size", 32),
+            kind: kind,
+            dryRun: options.flags.has("dry-run"),
         }), null, 2));
         return;
     }
