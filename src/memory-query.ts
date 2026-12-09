@@ -124,16 +124,27 @@ async function relevantConclusionSearch(
   for (const result of merged.values()) {
     if (conclusionMatchesEffectiveTags(result.record, tags, evidenceCache)) scoped.push(result);
   }
+  const directById = new Map(direct.map((result) => [result.record.id, result]));
   const scopedIds = scoped.map((result) => result.record.id);
   const rescored: SearchResult[] = [];
   for (let index = 0; index < scopedIds.length; index += CONCLUSION_RESCORE_BATCH_SIZE) {
-    rescored.push(
-      ...(await store.searchByIds({
-        ids: scopedIds.slice(index, index + CONCLUSION_RESCORE_BATCH_SIZE),
-        query,
-        kind: "conclusion",
-      })),
-    );
+    for (const item of await store.searchByIds({
+      ids: scopedIds.slice(index, index + CONCLUSION_RESCORE_BATCH_SIZE),
+      query,
+      kind: "conclusion",
+    })) {
+      const directHit = directById.get(item.record.id);
+      if (directHit?.retrieval === "hybrid" && directHit.semanticScore !== undefined) {
+        rescored.push({
+          ...item,
+          score: Math.max(item.score, directHit.score),
+          retrieval: "hybrid",
+          semanticScore: directHit.semanticScore,
+        });
+      } else {
+        rescored.push(item);
+      }
+    }
   }
   const ranked = rescored.sort((a, b) => b.score - a.score || b.record.createdAt.localeCompare(a.record.createdAt));
   return query.trim() ? selectRelevantResultsByIntent(ranked, query, limit) : ranked.slice(0, limit);

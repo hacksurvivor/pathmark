@@ -21,7 +21,7 @@ const USAGE = [
     "  pathmark doctor",
     "  pathmark compact [--apply] [--retention-days=N] [--tombstone-days=N] [--keep-deleted] [--no-dedupe] [--vacuum]",
     "  pathmark apply-aliases [--apply]",
-    "  pathmark embed [--limit=N] [--batch-size=N] [--kind=memory|conclusion] [--dry-run]",
+    "  pathmark embed [--limit=N] [--batch-size=N] [--kind=memory|conclusion] [--namespace=NAME|--all-namespaces] [--allow-remote-multi-namespace] [--dry-run]",
     "  pathmark backup [--output=FILE]",
     "  pathmark export [--output=FILE] [--namespace=NAME] [--tag=TAG] [--kind=memory|conclusion] [--include-deleted] [--encrypted]",
     "  pathmark import FILE [--namespace=NAME] [--dry-run]",
@@ -152,10 +152,17 @@ export async function runManagementCommand(command, args) {
         const kind = option(options, "kind");
         if (kind && kind !== "memory" && kind !== "conclusion")
             throw new Error("--kind must be memory or conclusion");
+        const namespace = option(options, "namespace");
+        const allNamespaces = options.flags.has("all-namespaces");
+        if (namespace && allNamespaces)
+            throw new Error("--namespace and --all-namespaces cannot be combined");
         console.log(JSON.stringify(await store.syncEmbeddings({
             limit: numberOption(options, "limit", 500),
             batchSize: numberOption(options, "batch-size", 32),
             kind: kind,
+            namespace,
+            allNamespaces,
+            allowRemoteMultiNamespace: options.flags.has("allow-remote-multi-namespace"),
             dryRun: options.flags.has("dry-run"),
         }), null, 2));
         return;

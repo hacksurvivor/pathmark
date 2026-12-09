@@ -127,6 +127,7 @@ export interface SearchResult {
     score: number;
     matchedTerms: string[];
     retrieval?: "lexical" | "hybrid";
+    semanticScore?: number;
 }
 export interface StoreDiagnosis {
     totalRecords: number;

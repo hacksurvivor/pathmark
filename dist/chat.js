@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 export class SynthesisUnavailableError extends Error {
@@ -15,6 +15,10 @@ const PROVIDER_UNAVAILABLE_PATTERNS = [
     /\b429\b/,
     /not signed in/i,
     /please sign in/i,
+    /authentication required/i,
+    /auth(?:entication)?\s+(?:failed|error|expired|needed|required)/i,
+    /login required/i,
+    /invalid[_ ]grant/i,
     /unauthorized/i,
     /\b401\b/,
     /enoent/i,
@@ -59,11 +63,16 @@ export async function synthesizeWithCommand(input) {
     }
     const errors = [];
     let unavailableCount = 0;
+    let sawEmptyReply = false;
     for (const provider of active) {
         try {
             const answer = await runSynthesisProvider(provider, input.config, input.question, prompt);
-            if (answer !== undefined)
+            if (answer !== undefined && answer.trim().length > 0)
                 return answer;
+            if (answer !== undefined) {
+                sawEmptyReply = true;
+                errors.push(chain.length > 1 ? `[${provider}] synthesis returned empty reply` : "synthesis returned empty reply");
+            }
         }
         catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
@@ -78,8 +87,11 @@ export async function synthesizeWithCommand(input) {
     if (unavailableCount === active.length && active.length > 0) {
         throw new SynthesisUnavailableError(combined);
     }
-    if (errors.length > 0)
+    if (errors.length > 0) {
+        if (sawEmptyReply && errors.length === 1 && chain.length === 1)
+            return "";
         throw new Error(combined);
+    }
     return undefined;
 }
 async function runSynthesisProvider(provider, config, question, prompt) {
@@ -168,25 +180,61 @@ function claudeFailureDetail(stdout) {
 function withoutPathmarkEnvironment() {
     return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PATHMARK_")));
 }
+// Run Antigravity in an isolated temp HOME and empty cwd so user hooks (~/.gemini/config/hooks.json),
+// MCP servers (~/.gemini/config/mcp_config.json), and interactive permissions can never run during synthesis.
+// Only the OAuth token files (if present) are linked into the isolated profile, and strict deny-all tool
+// settings are passed via --settings.
 async function runAntigravity(config, prompt) {
-    const isolatedCwd = path.join(os.tmpdir(), "pathmark-agy-synthesis");
-    await mkdir(isolatedCwd, { recursive: true });
-    const timeoutSec = Math.max(10, Math.ceil(config.chatTimeoutMs / 1000));
-    const args = [
-        "--output-format",
-        "json",
-        "--disable-slash-commands",
-        "--effort",
-        "low",
-        "--print-timeout",
-        `${timeoutSec}s`,
-    ];
-    if (config.antigravityModel)
-        args.push("--model", config.antigravityModel);
-    const env = withoutPathmarkEnvironment();
-    if (config.antigravityHome)
-        env.HOME = config.antigravityHome;
-    return await runCommand(config.antigravityCommand ?? "agy", args, prompt, config.chatTimeoutMs, parseAntigravityJsonAnswer, { env, cwd: isolatedCwd, failureDetail: antigravityFailureDetail });
+    const isolatedRoot = await mkdtemp(path.join(os.tmpdir(), "pathmark-agy-synthesis-"));
+    const isolatedHome = path.join(isolatedRoot, "home");
+    const isolatedCwd = path.join(isolatedRoot, "cwd");
+    try {
+        const agyCliDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
+        const agyConfigDir = path.join(isolatedHome, ".gemini", "config");
+        await mkdir(agyCliDir, { recursive: true });
+        await mkdir(agyConfigDir, { recursive: true });
+        await mkdir(isolatedCwd, { recursive: true });
+        const sourceHome = config.antigravityHome ?? os.homedir();
+        const sourceCliDir = path.join(sourceHome, ".gemini", "antigravity-cli");
+        for (const authFile of ["antigravity-oauth-token", "jetski_state.pbtxt", "installation_id"]) {
+            const src = path.join(sourceCliDir, authFile);
+            try {
+                await access(src);
+                await symlink(src, path.join(agyCliDir, authFile));
+            }
+            catch {
+                // Optional auth/state file absent; agy will report authentication required if needed.
+            }
+        }
+        const timeoutSec = Math.max(10, Math.ceil(config.chatTimeoutMs / 1000));
+        const lockedSettings = JSON.stringify({
+            agentMode: "",
+            toolPermission: "strict",
+            allowNonWorkspaceAccess: false,
+            disableSlashCommands: true,
+            enableTerminalSandbox: true,
+            permissions: { allow: [], deny: ["*"] },
+        });
+        const args = [
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--settings",
+            lockedSettings,
+            "--effort",
+            "low",
+            "--print-timeout",
+            `${timeoutSec}s`,
+        ];
+        if (config.antigravityModel)
+            args.push("--model", config.antigravityModel);
+        const env = { ...withoutPathmarkEnvironment(), HOME: isolatedHome };
+        return await runCommand(config.antigravityCommand ?? "agy", args, prompt, config.chatTimeoutMs, parseAntigravityJsonAnswer, { env, cwd: isolatedCwd, failureDetail: antigravityFailureDetail });
+    }
+    finally {
+        await rm(isolatedRoot, { recursive: true, force: true });
+    }
 }
 export function parseAntigravityJsonAnswer(stdout) {
     const trimmed = stdout.trim();
@@ -298,6 +346,9 @@ function runCommand(command, args, stdin, timeoutMs, parse = (stdout) => stdout.
             const detail = Buffer.concat(stderr).toString("utf8").trim() || failureDetail?.(output) || "";
             reject(new Error(`Synthesis command ${command} exited with code ${code}: ${detail}`));
         });
+        child.stdin.on("error", () => {
+            // Child exited before reading the full prompt (EPIPE); the close handler reports the real failure.
+        });
         child.stdin.end(stdin);
     });
 }
@@ -351,6 +402,9 @@ function runShellCommand(command, stdin, timeoutMs) {
                 return;
             }
             reject(new Error(`PATHMARK_CHAT_COMMAND exited with code ${code}: ${Buffer.concat(stderr).toString("utf8").trim()}`));
+        });
+        child.stdin.on("error", () => {
+            // Child exited before reading the full prompt (EPIPE); the close handler reports the real failure.
         });
         child.stdin.end(stdin);
     });

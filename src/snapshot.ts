@@ -41,19 +41,18 @@ export async function buildMemorySnapshot(
   // Scoped facts are fetched by tag, not filtered out of the newest 500 across the whole store: a large store
   // otherwise hides the current project's conclusions and the snapshot comes back empty.
   const namespaces = [...scopeTags].filter((tag) => tag.startsWith("namespace:"));
-  const newest = await store.listConclusions({ status: "approved", tags: namespaces, limit: 501 });
+  const newest = await store.listConclusions({ status: "approved", tags: namespaces, limit: 501, orderBy: "snapshotPriority" });
   const scoped = (
     await Promise.all(
       [...scopeTags]
         .filter((tag) => SCOPE_PREFIXES.some((prefix) => tag.startsWith(prefix)) && !tag.startsWith("namespace:"))
         // A namespace in scope narrows every lookup: scoped facts never cross namespaces.
-        .map((tag) => store.listConclusions({ status: "approved", tags: [tag, ...namespaces], limit: 200 })),
+        .map((tag) => store.listConclusions({ status: "approved", tags: [tag, ...namespaces], limit: 200, orderBy: "snapshotPriority" })),
     )
   )
     .flat()
-    // Folder-name and canonical-project matches compete by recency, so older facts under one name can't crowd out
-    // newer ones under the other.
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    // Folder-name and canonical-project matches compete by snapshot priority then recency.
+    .sort(compareSnapshotPriority);
   const candidates = [...new Map([...scoped, ...newest].map((record) => [record.id, record])).values()].filter(isSnapshotSafe);
   const seen = new Set<string>();
   const sections: Array<{ name: "USER" | "PROJECT" | "AGENT"; records: PathmarkRecord[] }> = [

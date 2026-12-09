@@ -163,6 +163,9 @@ function runShellCommand(command, stdin, timeoutMs) {
             else
                 reject(new Error(`PATHMARK_EMBEDDING_COMMAND exited with ${code}: ${Buffer.concat(stderr).toString("utf8").trim()}`));
         });
+        child.stdin.on("error", () => {
+            // Child exited before reading full stdin (EPIPE); the close handler reports the exit code/stderr.
+        });
         child.stdin.end(stdin);
     });
 }

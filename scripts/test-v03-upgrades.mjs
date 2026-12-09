@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "../dist/config.js";
 import { synthesizeWithCommand, SynthesisUnavailableError } from "../dist/chat.js";
+import { embedTexts } from "../dist/embeddings.js";
+import { answerMemory } from "../dist/memory-query.js";
+import { selectRelevantResultsByIntent } from "../dist/relevance.js";
 import { buildMemorySnapshot } from "../dist/snapshot.js";
 import { PathmarkStore } from "../dist/store.js";
 import { dreamMemory } from "../dist/dream.js";
@@ -14,18 +17,20 @@ import { reviewPending } from "../dist/review.js";
 const temp = await mkdtemp(path.join(os.tmpdir(), "pathmark-v03-test-"));
 
 try {
-  await testAntigravitySynthesisAndFallback();
+  await testAntigravitySynthesisIsolationAndFallback();
+  await testEpipeDoesNotCrashSynthesisOrEmbedder();
   await testDreamAndReviewFailFast();
+  await testDreamDedupePreservesVerifiedOwnerEvidence();
   await testAntigravityHooksAndSetup();
-  await testSnapshotPriorityRanking();
-  await testApplyAliasesAndVacuum();
-  await testHybridSemanticSearchAndFallback();
+  await testSnapshotPrioritySurvivesLargeHistory();
+  await testApplyAliasesPreservesMalformedLinesAndVacuums();
+  await testHybridSemanticSearchRecallNamespacesAndInvalidation();
   console.log("v0.3 upgrade tests passed");
 } finally {
   await rm(temp, { recursive: true, force: true });
 }
 
-async function testAntigravitySynthesisAndFallback() {
+async function testAntigravitySynthesisIsolationAndFallback() {
   const claudeCountFile = path.join(temp, "claude-calls.txt");
   const fakeClaude = path.join(temp, "fake-claude-limit.mjs");
   await writeFile(
@@ -41,13 +46,31 @@ async function testAntigravitySynthesisAndFallback() {
   );
   await chmod(fakeClaude, 0o755);
 
+  // Source home with hooks.json + mcp_config.json + auth token; isolated run must NOT inherit hooks/mcp.
+  const sourceHome = path.join(temp, "user-home");
+  await mkdir(path.join(sourceHome, ".gemini", "config"), { recursive: true });
+  await mkdir(path.join(sourceHome, ".gemini", "antigravity-cli"), { recursive: true });
+  await writeFile(path.join(sourceHome, ".gemini", "config", "hooks.json"), '{"pathmark":{}}');
+  await writeFile(path.join(sourceHome, ".gemini", "config", "mcp_config.json"), '{"mcpServers":{}}');
+  await writeFile(path.join(sourceHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "token-placeholder");
+
+  const agyCapture = path.join(temp, "agy-capture.json");
   const fakeAgy = path.join(temp, "fake-agy.mjs");
   await writeFile(
     fakeAgy,
     [
       "#!/usr/bin/env node",
+      'import { existsSync, writeFileSync } from "node:fs";',
+      'import path from "node:path";',
       'let stdin = "";',
       "for await (const chunk of process.stdin) stdin += String(chunk);",
+      `writeFileSync(${JSON.stringify(agyCapture)}, JSON.stringify({`,
+      "  argv: process.argv.slice(2),",
+      "  home: process.env.HOME,",
+      '  hasHooks: existsSync(path.join(process.env.HOME, ".gemini", "config", "hooks.json")),',
+      '  hasMcp: existsSync(path.join(process.env.HOME, ".gemini", "config", "mcp_config.json")),',
+      '  hasToken: existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")),',
+      "}));",
       'const ok = stdin.includes("fallback-memory-marker");',
       'process.stdout.write(JSON.stringify({ status: "SUCCESS", response: ok ? "agy-ok" : "missing" }));',
     ].join("\n"),
@@ -61,6 +84,7 @@ async function testAntigravitySynthesisAndFallback() {
     synthesisFallbacks: ["antigravity"],
     claudeCommand: fakeClaude,
     antigravityCommand: fakeAgy,
+    antigravityHome: sourceHome,
   });
 
   const first = await synthesizeWithCommand({
@@ -72,6 +96,18 @@ async function testAntigravitySynthesisAndFallback() {
   assert.equal(first, "agy-ok");
   assert.equal(disabled.has("claude"), true, "rate-limited primary is marked disabled for the rest of the run");
 
+  const captured = JSON.parse(await readFile(agyCapture, "utf8"));
+  assert.notEqual(captured.home, sourceHome, "antigravity synthesis runs in an isolated temp HOME");
+  assert.equal(captured.hasHooks, false, "user hooks.json is never mounted in synthesis HOME");
+  assert.equal(captured.hasMcp, false, "user mcp_config.json is never mounted in synthesis HOME");
+  assert.equal(captured.hasToken, true, "oauth token is linked into isolated HOME");
+  assert.equal(captured.argv.includes("--sandbox"), true);
+  const settingsIdx = captured.argv.indexOf("--settings");
+  assert.ok(settingsIdx >= 0);
+  const settings = JSON.parse(captured.argv[settingsIdx + 1]);
+  assert.equal(settings.toolPermission, "strict");
+  assert.deepEqual(settings.permissions.deny, ["*"]);
+
   // Second call skips claude immediately and goes straight to antigravity.
   const second = await synthesizeWithCommand({
     config: cfg,
@@ -80,10 +116,35 @@ async function testAntigravitySynthesisAndFallback() {
     disabledProviders: disabled,
   });
   assert.equal(second, "agy-ok");
-  const claudeCalls = (await import("node:fs")).readFileSync(claudeCountFile, "utf8").trim().split("\n").length;
+  const claudeCalls = (await readFile(claudeCountFile, "utf8")).trim().split("\n").length;
   assert.equal(claudeCalls, 1, "disabled provider is not invoked again");
 
-  // When every configured provider hits quota, SynthesisUnavailableError is thrown.
+  // Real auth error ("authentication required") disables provider; empty reply advances to next fallback.
+  const fakeAuthErr = path.join(temp, "fake-auth-err.mjs");
+  await writeFile(fakeAuthErr, '#!/usr/bin/env node\nprocess.stderr.write("authentication required");\nprocess.exit(1);\n');
+  await chmod(fakeAuthErr, 0o755);
+
+  const fakeEmpty = path.join(temp, "fake-empty.mjs");
+  await writeFile(fakeEmpty, '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ is_error: false, result: "   " }));\n');
+  await chmod(fakeEmpty, 0o755);
+
+  const authDisabled = new Set();
+  const afterAuthAndEmpty = await synthesizeWithCommand({
+    config: baseConfig({
+      synthesisProvider: "antigravity",
+      synthesisFallbacks: ["claude", "command"],
+      antigravityCommand: fakeAuthErr,
+      claudeCommand: fakeEmpty,
+      chatCommand: `${JSON.stringify(process.execPath)} -e 'process.stdout.write("cmd-fallback-ok")'`,
+    }),
+    question: "Advance past auth error and blank reply",
+    context: [sampleResult("x")],
+    disabledProviders: authDisabled,
+  });
+  assert.equal(afterAuthAndEmpty, "cmd-fallback-ok");
+  assert.equal(authDisabled.has("antigravity"), true, "'authentication required' marks provider unavailable");
+
+  // When every configured provider hits quota/auth, SynthesisUnavailableError is thrown.
   await assert.rejects(
     () =>
       synthesizeWithCommand({
@@ -92,6 +153,40 @@ async function testAntigravitySynthesisAndFallback() {
         context: [sampleResult("x")],
       }),
     SynthesisUnavailableError,
+  );
+}
+
+async function testEpipeDoesNotCrashSynthesisOrEmbedder() {
+  const earlyExit = path.join(temp, "early-exit.mjs");
+  await writeFile(earlyExit, '#!/usr/bin/env node\nprocess.stderr.write("authentication required\\n");\nprocess.exit(1);\n');
+  await chmod(earlyExit, 0o755);
+
+  const okFallback = path.join(temp, "ok-fallback.mjs");
+  await writeFile(okFallback, '#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdout.write("survived-epipe");\n');
+  await chmod(okFallback, 0o755);
+
+  // Large 512 KB prompt forces EPIPE if child exits before reading stdin.
+  const hugeText = "A".repeat(512 * 1024);
+  const answer = await synthesizeWithCommand({
+    config: baseConfig({
+      synthesisProvider: "antigravity",
+      synthesisFallbacks: ["command"],
+      antigravityCommand: earlyExit,
+      chatCommand: okFallback,
+    }),
+    question: "Survive EPIPE",
+    context: [sampleResult(hugeText)],
+  });
+  assert.equal(answer, "survived-epipe");
+
+  await assert.rejects(
+    () =>
+      embedTexts(
+        baseConfig({ embeddingProvider: "command", embeddingCommand: earlyExit }),
+        [hugeText],
+        { purpose: "document", timeoutMs: 3_000 },
+      ),
+    /exited with 1/,
   );
 }
 
@@ -121,9 +216,8 @@ async function testDreamAndReviewFailFast() {
   }
   const dreamRes = await dreamMemory(store, cfg, { apply: true });
   assert.equal(dreamRes.projects.length, 1, "dream aborts after the first project hits SynthesisUnavailableError");
-  assert.equal((await import("node:fs")).readFileSync(callsFile, "utf8").trim().split("\n").length, 1);
+  assert.equal((await readFile(callsFile, "utf8")).trim().split("\n").length, 1);
 
-  // Also test reviewPending fail-fast across multiple projects.
   await store.proposeConclusion({ text: "Pending alpha fact", tags: ["project:alpha"], source: "test" });
   await store.proposeConclusion({ text: "Pending beta fact", tags: ["project:beta"], source: "test" });
   const reviewRes = await reviewPending(store, cfg, { apply: true });
@@ -131,12 +225,61 @@ async function testDreamAndReviewFailFast() {
   assert.equal(reviewRes.undecided, 2, "remaining pending items stay undecided");
 }
 
+async function testDreamDedupePreservesVerifiedOwnerEvidence() {
+  const storeDir = path.join(temp, "dream-dedupe-promote");
+  const now = new Date().toISOString();
+  const store = new PathmarkStore(baseConfig({ storeDir }));
+  const { record: pendingUncited } = await store.proposeConclusion({
+    text: "Always deploy Pathmark via squash PRs.",
+    tags: ["project:delta", "decision"],
+    source: "old-run",
+  });
+  const ev1 = await store.add({
+    kind: "memory",
+    text: "Always deploy Pathmark via squash PRs.",
+    tags: ["project:delta", "role-user", "codex-raw"],
+    source: "hook",
+    createdAt: now,
+  });
+  const ev2 = await store.add({
+    kind: "memory",
+    text: "Yes, squash PRs only for Pathmark.",
+    tags: ["project:delta", "role-user", "codex-raw"],
+    source: "hook",
+    createdAt: now,
+  });
+
+  const fakeSynth = path.join(temp, "fake-dream-promote.mjs");
+  await writeFile(
+    fakeSynth,
+    [
+      "#!/usr/bin/env node",
+      'let stdin = "";',
+      "for await (const chunk of process.stdin) stdin += String(chunk);",
+      'if (stdin.includes("Verification task.")) {',
+      '  process.stdout.write(JSON.stringify({ supported: true }));',
+      "} else {",
+      `  process.stdout.write(JSON.stringify({ conclusions: [{ text: "Always deploy Pathmark via squash PRs.", tags: ["decision"], evidenceIds: [${JSON.stringify(ev1.id)}, ${JSON.stringify(ev2.id)}], confidence: 0.95 }] }));`,
+      "}",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(fakeSynth, 0o755);
+
+  const cfg = baseConfig({ storeDir, synthesisProvider: "command", chatCommand: fakeSynth });
+  const res = await dreamMemory(store, cfg, { apply: true, autoApprove: true });
+  assert.equal(res.projects[0].changes[0].action, "approved", "verified owner evidence promotes identical pending conclusion");
+  const approved = await store.listConclusions({ status: "approved", tags: ["project:delta"] });
+  assert.equal(approved.length, 1);
+  assert.equal(approved[0].evidenceIds?.includes(ev1.id), true, "new verified evidence citation is preserved");
+  assert.equal((await store.get(pendingUncited.id)), undefined, "old uncited pending duplicate is superseded");
+}
+
 async function testAntigravityHooksAndSetup() {
   const storeDir = path.join(temp, "agy-hooks");
   const cwd = path.join(temp, "agy-workspace");
   const env = { ...process.env, PATHMARK_STORE_DIR: storeDir, PATHMARK_CODEX_PROACTIVE_RECALL: "0", PATHMARK_CODEX_PROACTIVE_CONSOLIDATION: "0" };
 
-  // Setup command includes antigravity.
   const setupRes = spawnSync(process.execPath, ["dist/index.js", "setup", "antigravity", "--json"], {
     cwd: process.cwd(),
     env,
@@ -146,9 +289,12 @@ async function testAntigravityHooksAndSetup() {
   const setupJson = JSON.parse(setupRes.stdout);
   assert.equal(setupJson.target, "antigravity");
   assert.ok(setupJson.config.mcp_config.mcpServers.pathmark);
-  assert.ok(setupJson.config.hooks.pathmark.SessionStart);
+  assert.equal(
+    setupJson.config.hooks.pathmark.SessionStart[0].command.includes(storeDir),
+    true,
+    "setup antigravity passes configured PATHMARK_STORE_DIR to hook commands too",
+  );
 
-  // PreInvocation with invocationNum === 0 captures user input with harness:antigravity.
   const pre0 = runHook("before-agent", {
     conversationId: "conv-agy-1",
     workspacePaths: [cwd],
@@ -158,10 +304,9 @@ async function testAntigravityHooksAndSetup() {
   }, env, ["--client=antigravity"]);
   assert.equal(pre0.status, 0, pre0.stderr);
   const pre0Out = JSON.parse(pre0.stdout);
-  assert.equal("hookSpecificOutput" in pre0Out, false, "antigravity hook never emits unknown keys");
+  assert.equal("hookSpecificOutput" in pre0Out, false);
   assert.equal("suppressOutput" in pre0Out, false);
 
-  // PreInvocation with invocationNum > 0 is a no-op {}.
   const pre2 = runHook("before-agent", {
     conversationId: "conv-agy-1",
     workspacePaths: [cwd],
@@ -172,7 +317,6 @@ async function testAntigravityHooksAndSetup() {
   assert.equal(pre2.status, 0, pre2.stderr);
   assert.deepEqual(JSON.parse(pre2.stdout), {});
 
-  // Stop hook extracts assistant reply from Antigravity PLANNER_RESPONSE transcript.
   const transcriptPath = path.join(temp, "agy-transcript.jsonl");
   await writeFile(
     transcriptPath,
@@ -197,7 +341,6 @@ async function testAntigravityHooksAndSetup() {
   assert.equal(all.some((r) => r.text.includes("Should NOT be captured")), false);
   assert.equal(all.some((r) => r.text.includes("Antigravity final assistant reply") && r.tags.includes("role-assistant") && r.tags.includes("harness:antigravity")), true);
 
-  // Add an approved conclusion for this project and verify SessionStart emits strict injectSteps protojson.
   const projTag = all[0].tags.find((t) => t.startsWith("project:"));
   await store.add({
     kind: "conclusion",
@@ -213,19 +356,18 @@ async function testAntigravityHooksAndSetup() {
   assert.equal(startOut.injectSteps[0].systemMessage.systemMessage.includes("Antigravity always uses strict protojson"), true);
 }
 
-async function testSnapshotPriorityRanking() {
+async function testSnapshotPrioritySurvivesLargeHistory() {
   const storeDir = path.join(temp, "snap-priority");
   const store = new PathmarkStore(baseConfig({ storeDir }));
   const approved = { status: "approved", proposedAt: "2026-12-01T00:00:00.000Z", decidedAt: "2026-12-01T00:00:00.000Z" };
 
-  // Older pinned and decision facts must beat newer low-priority history notes under a tight budget.
   await store.add({
     kind: "conclusion",
     text: "PINNED_CORE_RULE: never merge without running validate.sh",
     tags: ["project:demo", "pinned"],
     source: "test",
-    createdAt: "2026-11-01T00:00:00.000Z",
-    updatedAt: "2026-11-01T00:00:00.000Z",
+    createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: "2026-10-01T00:00:00.000Z",
     approval: approved,
   });
   await store.add({
@@ -233,30 +375,34 @@ async function testSnapshotPriorityRanking() {
     text: "DECISION_CORE: production runs on port 3100 behind Tailscale",
     tags: ["project:demo", "decision"],
     source: "test",
-    createdAt: "2026-11-02T00:00:00.000Z",
-    updatedAt: "2026-11-02T00:00:00.000Z",
+    createdAt: "2026-10-02T00:00:00.000Z",
+    updatedAt: "2026-10-02T00:00:00.000Z",
     approval: approved,
   });
-  for (let i = 0; i < 10; i += 1) {
-    await store.add({
+  // Insert 220 newer routine conclusions (more than the 200 scoped SQL limit) to prove SQL orders by priority before LIMIT.
+  const bulk = [];
+  for (let i = 0; i < 220; i += 1) {
+    const ts = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 60_000).toISOString();
+    bulk.push({
       kind: "conclusion",
-      text: `HISTORY_NOISE_${i}: ${"routine log note ".repeat(12)}`,
+      text: `HISTORY_NOISE_${i}: routine note entry`,
       tags: ["project:demo", "section:history"],
       source: "test",
-      createdAt: `2026-12-09T00:0${i}:00.000Z`,
-      updatedAt: `2026-12-09T00:0${i}:00.000Z`,
+      createdAt: ts,
+      updatedAt: ts,
       approval: approved,
     });
   }
+  await store.addRecords(bulk);
 
   const snap = await buildMemorySnapshot(store, { scopeTags: ["project:demo"], charLimit: 600 });
-  assert.equal(snap.context.includes("PINNED_CORE_RULE"), true, "pinned fact beats newer history");
-  assert.equal(snap.context.includes("DECISION_CORE"), true, "decision fact beats newer history");
+  assert.equal(snap.context.includes("PINNED_CORE_RULE"), true, "pinned fact survives >200 newer routine facts");
+  assert.equal(snap.context.includes("DECISION_CORE"), true, "decision fact survives >200 newer routine facts");
   assert.equal(snap.records[0].text.includes("PINNED_CORE_RULE"), true, "pinned ranks first");
   assert.equal(snap.records[1].text.includes("DECISION_CORE"), true, "decision ranks second");
 }
 
-async function testApplyAliasesAndVacuum() {
+async function testApplyAliasesPreservesMalformedLinesAndVacuums() {
   const storeDir = path.join(temp, "aliases-vacuum");
   const cfg = baseConfig({ storeDir });
   const store = new PathmarkStore(cfg);
@@ -265,6 +411,9 @@ async function testApplyAliasesAndVacuum() {
 
   const r1 = await store.add({ kind: "memory", text: "Legacy co-ode record", tags: ["project:co-ode", "role-user"], source: "t" });
   await store.add({ kind: "memory", text: "Already canonical record", tags: ["project:co-od", "role-user"], source: "t" });
+  // Append an unrelated malformed line that must NOT be dropped by applyAliases.
+  await appendFile(cfg.memoryFile, "{not-valid-json-preserve-me\n", "utf8");
+
   const preview = await store.applyAliases({ dryRun: true });
   assert.equal(preview.applied, false);
   assert.equal(preview.updatedRecords, 1);
@@ -276,14 +425,16 @@ async function testApplyAliasesAndVacuum() {
   const reloaded = await store.get(r1.id);
   assert.equal(reloaded?.tags.includes("project:co-od"), true);
   assert.equal(reloaded?.tags.includes("project:co-ode"), false);
+  const rawAfter = await readFile(cfg.memoryFile, "utf8");
+  assert.equal(rawAfter.includes("{not-valid-json-preserve-me"), true, "applyAliases preserves unrelated malformed lines");
 
   const vac = await store.compact({ dryRun: false, vacuum: true });
   assert.equal(vac.vacuumed, true);
 }
 
-async function testHybridSemanticSearchAndFallback() {
+async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
   const storeDir = path.join(temp, "hybrid-embed");
-  // Deterministic mock embeddings: quota/лимиты -> [1, 0, 0], simulator/симулятор -> [0, 1, 0], other -> [0, 0, 1]
+  const seenBatches = [];
   const vecFor = (text) => {
     const lower = text.toLowerCase();
     if (lower.includes("quota") || lower.includes("limit") || lower.includes("лимит") || lower.includes("квот")) return [1, 0, 0];
@@ -296,6 +447,7 @@ async function testHybridSemanticSearchAndFallback() {
     for await (const chunk of req) body += String(chunk);
     const parsed = JSON.parse(body);
     const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
+    seenBatches.push(inputs);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
       JSON.stringify({
@@ -322,36 +474,77 @@ async function testHybridSemanticSearchAndFallback() {
     source: "test",
     approval: approved,
   });
-  await store.add({
+  const simRec = await store.add({
     kind: "conclusion",
     text: "Shut down booted iOS simulator after tests finish",
     tags: ["project:fleet", "decision"],
     source: "test",
     approval: approved,
   });
-  // Pending conclusion must NOT be embedded or returned.
-  await store.proposeConclusion({
-    text: "Pending unapproved quota note",
-    tags: ["project:fleet"],
+  await store.add({
+    kind: "conclusion",
+    text: "Client Alpha secret quota schedule",
+    tags: ["project:fleet", "namespace:client-a", "decision"],
     source: "test",
+    approval: approved,
   });
+  await store.add({
+    kind: "conclusion",
+    text: "Client Beta secret quota schedule",
+    tags: ["project:fleet", "namespace:client-b", "decision"],
+    source: "test",
+    approval: approved,
+  });
+  await store.proposeConclusion({ text: "Pending unapproved quota note", tags: ["project:fleet"], source: "test" });
 
-  const synced = await store.syncEmbeddings({ limit: 50 });
-  assert.equal(synced.embedded, 2, "only live recallable records are embedded (pending excluded)");
-  assert.equal(synced.remaining, 0);
+  // Default embed only embeds unnamespaced records (never sends client-a or client-b).
+  const defaultSynced = await store.syncEmbeddings({ limit: 50 });
+  assert.equal(defaultSynced.embedded, 2);
+  assert.equal(seenBatches.flat().some((t) => t.includes("Client Alpha") || t.includes("Client Beta")), false);
 
-  // Cross-lingual query (Russian -> English) with zero shared lexical tokens!
+  // --all-namespaces groups by namespace so client-a and client-b are never in the same batch.
+  seenBatches.length = 0;
+  const allSynced = await store.syncEmbeddings({ limit: 50, allNamespaces: true });
+  assert.equal(allSynced.embedded, 2);
+  assert.equal(
+    seenBatches.every((batch) => !(batch.some((t) => t.includes("Client Alpha")) && batch.some((t) => t.includes("Client Beta")))),
+    true,
+    "different namespaces never share one embedding payload",
+  );
+
+  // Remote non-loopback endpoint refuses --all-namespaces without explicit opt-in.
+  const remoteStore = new PathmarkStore(
+    baseConfig({ storeDir, embeddingProvider: "openai-compatible", embeddingUrl: "https://api.example.com/v1", embeddingModel: "m" }),
+  );
+  await assert.rejects(() => remoteStore.syncEmbeddings({ allNamespaces: true }), /non-loopback/);
+
+  // Cross-lingual Russian -> English survives BOTH store.search AND relevance / answerMemory!
   const crossResults = await store.search({ query: "когда сброс лимита квот", tags: ["project:fleet"] });
-  assert.equal(crossResults.length, 1);
-  assert.equal(crossResults[0].record.id, quotaRec.id);
-  assert.equal(crossResults[0].retrieval, "hybrid");
+  assert.equal(crossResults.some((r) => r.record.id === quotaRec.id && r.retrieval === "hybrid" && r.semanticScore >= 0.9), true);
+  const filtered = selectRelevantResultsByIntent(crossResults, "когда сброс лимита квот", 5);
+  assert.equal(filtered.some((r) => r.record.id === quotaRec.id), true, "relevance filter preserves strong semantic hits");
+  const answered = await answerMemory(store, cfg, "когда сброс лимита квот", { tags: ["project:fleet"] });
+  assert.equal(
+    answered.records.some((r) => r.id === quotaRec.id),
+    true,
+    "answerMemory returns cross-lingual semantic conclusion",
+  );
 
-  // Shut down embedding server and verify lexical search degrades gracefully with no error!
+  // Editing a conclusion invalidates its stale vector immediately (even without re-embedding).
+  await store.update(quotaRec.id, { text: "Completely unrelated gardening note" });
+  const afterEdit = await store.search({ query: "когда сброс лимита квот", tags: ["project:fleet"] });
+  assert.equal(afterEdit.some((r) => r.record.id === quotaRec.id), false, "edited conclusion no longer matches old vector");
+
+  // Hard purge removes derived embedding rows from SQLite.
+  await store.purge({ id: simRec.id, dryRun: false });
+  const afterPurge = await store.search({ query: "выключать симулятор", tags: ["project:fleet"] });
+  assert.equal(afterPurge.some((r) => r.record.id === simRec.id), false, "purged conclusion vector is removed");
+
+  // Shut down embedding server and verify lexical search degrades gracefully.
   await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-  const fallbackResults = await store.search({ query: "weekly quota resets", tags: ["project:fleet"] });
-  assert.equal(fallbackResults.length, 1);
-  assert.equal(fallbackResults[0].record.id, quotaRec.id);
-  assert.equal(fallbackResults[0].retrieval, "lexical");
+  const fallbackResults = await store.search({ query: "gardening note", tags: ["project:fleet"] });
+  assert.equal(fallbackResults[0]?.record.id, quotaRec.id);
+  assert.equal(fallbackResults[0]?.retrieval, "lexical");
 }
 
 function runHook(event, input, env, args = []) {

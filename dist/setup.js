@@ -216,6 +216,7 @@ function setupGuide(target) {
         };
     }
     if (target === "antigravity") {
+        const storeEnv = `PATHMARK_STORE_DIR=${shellQuote(config.storeDir)}`;
         return {
             target,
             title: "Antigravity (agy)",
@@ -235,21 +236,21 @@ function setupGuide(target) {
                         SessionStart: [
                             {
                                 type: "command",
-                                command: "pathmark hook session-start --client=antigravity",
+                                command: `${storeEnv} pathmark hook session-start --client=antigravity`,
                                 timeout: 30,
                             },
                         ],
                         PreInvocation: [
                             {
                                 type: "command",
-                                command: "pathmark hook before-agent --client=antigravity",
+                                command: `${storeEnv} pathmark hook before-agent --client=antigravity`,
                                 timeout: 20,
                             },
                         ],
                         Stop: [
                             {
                                 type: "command",
-                                command: "pathmark hook after-agent --client=antigravity",
+                                command: `${storeEnv} pathmark hook after-agent --client=antigravity`,
                                 timeout: 20,
                             },
                         ],

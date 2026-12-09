@@ -296,6 +296,7 @@ export class PathmarkStore {
     tags?: string[];
     limit?: number;
     offset?: number;
+    orderBy?: "updatedAt" | "snapshotPriority";
   } = {}): Promise<PathmarkRecord[]> {
     const db = await this.database();
     const status = input.status ?? "approved";
@@ -318,8 +319,26 @@ export class PathmarkStore {
     }
     const limit = Math.max(1, Math.min(input.limit ?? 50, 501));
     const offset = Math.max(0, Math.min(input.offset ?? 0, 1_000_000));
+    const orderSql =
+      input.orderBy === "snapshotPriority"
+        ? `CASE
+             WHEN instr(tags_key, char(31)||'pinned'||char(31)) > 0 THEN 4
+             WHEN instr(tags_key, char(31)||'decision'||char(31)) > 0
+               OR instr(tags_key, char(31)||'constraint'||char(31)) > 0
+               OR instr(tags_key, char(31)||'gotcha'||char(31)) > 0
+               OR instr(tags_key, char(31)||'section:decisions'||char(31)) > 0
+               OR instr(tags_key, char(31)||'section:gotchas'||char(31)) > 0 THEN 3
+             WHEN instr(tags_key, char(31)||'architecture'||char(31)) > 0
+               OR instr(tags_key, char(31)||'preference'||char(31)) > 0
+               OR instr(tags_key, char(31)||'account'||char(31)) > 0
+               OR instr(tags_key, char(31)||'section:architecture'||char(31)) > 0
+               OR instr(tags_key, char(31)||'section:preferences'||char(31)) > 0
+               OR instr(tags_key, char(31)||'section:accounts'||char(31)) > 0 THEN 2
+             ELSE 1
+           END DESC, updated_at DESC`
+        : "updated_at DESC";
     const rows = db
-      .prepare(`SELECT * FROM records WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM records WHERE ${clauses.join(" AND ")} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
       .all(...parameters, limit, offset) as unknown as IndexedRow[];
     return rows.map(rowToRecord);
   }
@@ -430,6 +449,7 @@ export class PathmarkStore {
       }
       await this.rewriteRecords(replacements);
       indexRecords(db, [...replacements.values()]);
+      deleteEmbeddingsForIds(db, [...replacements.keys()]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return replacements.get(id) ?? updated;
     });
@@ -500,6 +520,7 @@ export class PathmarkStore {
       await writeAtomic(tmp, this.config.memoryFile, lines.length > 0 ? `${lines.join("\n")}\n` : "");
       const kept = parsed.records.filter((record) => !removedIds.has(record.id));
       replaceIndexRecords(db, kept);
+      pruneOrphanEmbeddings(db);
       await updateIndexMetadata(db, this.config.memoryFile, parsed.invalidRecordCount);
       setMeta(db, ACTIVITY_PRUNED_AT_KEY, String(now));
       return { applied: true, removedRecords: removedIds.size };
@@ -526,6 +547,7 @@ export class PathmarkStore {
       const deleted = { ...existing, deletedAt: now, updatedAt: now };
       await this.rewriteRecord(id, deleted);
       indexRecords(db, [deleted]);
+      deleteEmbeddingsForIds(db, [id]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return deleted;
     });
@@ -551,6 +573,7 @@ export class PathmarkStore {
 
       await this.rewriteRecords(replacements);
       indexRecords(db, [...replacements.values()]);
+      deleteEmbeddingsForIds(db, [...replacements.keys()]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return replacements.size;
     });
@@ -644,6 +667,7 @@ export class PathmarkStore {
       else if (patch.expiresAt !== undefined) updated.expiresAt = patch.expiresAt;
       await this.rewriteRecords(new Map([[id, updated]]));
       indexRecords(db, [updated]);
+      deleteEmbeddingsForIds(db, [id]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return updated;
     });
@@ -667,6 +691,7 @@ export class PathmarkStore {
       if (replacements.size === 0) return 0;
       await this.rewriteRecords(replacements);
       indexRecords(db, [...replacements.values()]);
+      deleteEmbeddingsForIds(db, [...replacements.keys()]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return replacements.size;
     });
@@ -709,6 +734,7 @@ export class PathmarkStore {
       if (replacements.size > 0 || additions.size > 0) {
         await this.rewriteRecords(replacements, [...additions.values()]);
         indexRecords(db, [...replacements.values(), ...additions.values()]);
+        deleteEmbeddingsForIds(db, [...replacements.keys()]);
         await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       }
       return { added: additions.size, updated: replacements.size, unchanged };
@@ -753,6 +779,7 @@ export class PathmarkStore {
       const superseded: PathmarkRecord = { ...existing, supersededBy: replacement.id, deletedAt: now, updatedAt: now };
       await this.rewriteRecords(new Map([[id, superseded]]), [replacement]);
       indexRecords(db, [superseded, replacement]);
+      deleteEmbeddingsForIds(db, [id]);
       await updateIndexMetadata(db, this.config.memoryFile, currentInvalidRecordCount(db));
       return replacement;
     });
@@ -778,6 +805,7 @@ export class PathmarkStore {
       await this.replaceCanonical(kept);
       const db = await this.database();
       replaceIndexRecords(db, kept);
+      pruneOrphanEmbeddings(db);
       await updateIndexMetadata(db, this.config.memoryFile, 0);
       return maintenanceResult(kept, 0, this.indexFile, matches.length, true, backupFile);
     });
@@ -800,6 +828,7 @@ export class PathmarkStore {
       }
       if (removed === 0) {
         const db = await this.database();
+        pruneOrphanEmbeddings(db);
         const vacuumed = options.vacuum === true || shouldVacuumIndex(db) ? vacuumIndex(db) : false;
         return {
           ...maintenanceResult(parsed.records, parsed.invalidRecordCount, this.indexFile, 0, vacuumed),
@@ -810,6 +839,7 @@ export class PathmarkStore {
       await this.replaceCanonical(compacted);
       const db = await this.database();
       replaceIndexRecords(db, compacted);
+      pruneOrphanEmbeddings(db);
       await updateIndexMetadata(db, this.config.memoryFile, 0);
       const vacuumed = vacuumIndex(db);
       return {
@@ -831,9 +861,9 @@ export class PathmarkStore {
       const parsed = parseJsonl(raw);
       const now = new Date().toISOString();
       const byAlias: Record<string, number> = {};
-      let updatedRecords = 0;
-      const rewritten = parsed.records.map((record) => {
-        if (record.deletedAt) return record;
+      const replacements = new Map<string, PathmarkRecord>();
+      for (const record of parsed.records) {
+        if (record.deletedAt) continue;
         let changed = false;
         const nextTags: string[] = [];
         for (const tag of record.tags) {
@@ -849,42 +879,70 @@ export class PathmarkStore {
           }
           nextTags.push(tag);
         }
-        if (!changed) return record;
-        updatedRecords += 1;
-        return {
+        if (!changed) continue;
+        replacements.set(record.id, {
           ...record,
           tags: normalizeTags(nextTags),
           updatedAt: now > record.updatedAt ? now : record.updatedAt,
-        };
-      });
-      if (options.dryRun !== false || updatedRecords === 0) {
-        return { applied: false, updatedRecords, aliasesLoaded: aliasCount, byAlias };
+        });
+      }
+      if (options.dryRun !== false || replacements.size === 0) {
+        return { applied: false, updatedRecords: replacements.size, aliasesLoaded: aliasCount, byAlias };
       }
       const backupFile = await this.createBackup();
-      await this.replaceCanonical(rewritten);
+      // Rewrite matched records in place so unrelated malformed JSONL lines are never silently dropped.
+      await this.rewriteRecords(replacements);
       const db = await this.database();
-      replaceIndexRecords(db, rewritten);
-      await updateIndexMetadata(db, this.config.memoryFile, 0);
-      return { applied: true, updatedRecords, aliasesLoaded: aliasCount, byAlias, backupFile };
+      indexRecords(db, [...replacements.values()]);
+      deleteEmbeddingsForIds(db, [...replacements.keys()]);
+      await updateIndexMetadata(db, this.config.memoryFile, parsed.invalidRecordCount);
+      return { applied: true, updatedRecords: replacements.size, aliasesLoaded: aliasCount, byAlias, backupFile };
     });
   }
 
   async syncEmbeddings(options: {
     limit?: number;
     kind?: PathmarkRecordKind;
+    namespace?: string;
+    allNamespaces?: boolean;
+    allowRemoteMultiNamespace?: boolean;
     batchSize?: number;
     dryRun?: boolean;
   } = {}): Promise<EmbeddingSyncResult> {
     const model = effectiveEmbeddingModel(this.config);
     if (!model) throw new Error("PATHMARK_EMBEDDING_PROVIDER and PATHMARK_EMBEDDING_MODEL must be configured");
+    if (options.allNamespaces && this.config.embeddingProvider !== "command" && !isLoopbackUrl(this.config.embeddingUrl) && !options.allowRemoteMultiNamespace) {
+      throw new Error("Refusing --all-namespaces against a non-loopback embedding endpoint; pass --namespace=NAME or --allow-remote-multi-namespace.");
+    }
     const db = await this.database();
     const dryRun = options.dryRun === true;
     const limit = Math.max(1, Math.min(Math.trunc(options.limit ?? 500), 50_000));
     const batchSize = Math.max(1, Math.min(Math.trunc(options.batchSize ?? 32), 128));
     const now = new Date().toISOString();
 
-    const kindClause = options.kind ? " AND records.kind = ?" : "";
-    const kindParams = options.kind ? [options.kind] : [];
+    const targetNamespace = options.allNamespaces
+      ? undefined
+      : options.namespace
+        ? namespaceTag(options.namespace)
+        : this.config.defaultNamespace
+          ? namespaceTag(this.config.defaultNamespace)
+          : null; // null = unnamespaced records only
+
+    const scopeClauses: string[] = [];
+    const scopeParams: Array<string | number> = [];
+    if (options.kind) {
+      scopeClauses.push("records.kind = ?");
+      scopeParams.push(options.kind);
+    }
+    if (targetNamespace === null) {
+      scopeClauses.push("instr(records.tags_key, ?) = 0");
+      scopeParams.push("\u001fnamespace:");
+    } else if (typeof targetNamespace === "string") {
+      scopeClauses.push("instr(records.tags_key, ?) > 0");
+      scopeParams.push(`\u001f${targetNamespace}\u001f`);
+    }
+    const scopeSql = scopeClauses.length > 0 ? ` AND ${scopeClauses.join(" AND ")}` : "";
+
     const missingRows = db
       .prepare(
         `SELECT records.id, records.text, records.tags_json, records.content_hash
@@ -893,10 +951,10 @@ export class PathmarkStore {
          WHERE records.deleted_at IS NULL
            AND (records.expires_at IS NULL OR records.expires_at > ?)
            AND NOT (records.kind = 'conclusion' AND (instr(records.tags_key, ?) > 0 OR instr(records.tags_key, ?) > 0))
-           AND (e.record_id IS NULL OR e.content_hash != records.content_hash)${kindClause}
+           AND (e.record_id IS NULL OR e.content_hash != records.content_hash)${scopeSql}
          ORDER BY records.priority DESC, records.updated_at DESC`,
       )
-      .all(model, now, `\u001f${APPROVAL_PENDING_TAG}\u001f`, `\u001f${APPROVAL_REJECTED_TAG}\u001f`, ...kindParams) as Array<{
+      .all(model, now, `\u001f${APPROVAL_PENDING_TAG}\u001f`, `\u001f${APPROVAL_REJECTED_TAG}\u001f`, ...scopeParams) as Array<{
       id: string;
       text: string;
       tags_json: string;
@@ -907,23 +965,17 @@ export class PathmarkStore {
       .prepare(
         `SELECT COUNT(*) AS count FROM records
          WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-           AND NOT (kind = 'conclusion' AND (instr(tags_key, ?) > 0 OR instr(tags_key, ?) > 0))${kindClause}`,
+           AND NOT (kind = 'conclusion' AND (instr(tags_key, ?) > 0 OR instr(tags_key, ?) > 0))${scopeSql}`,
       )
-      .get(now, `\u001f${APPROVAL_PENDING_TAG}\u001f`, `\u001f${APPROVAL_REJECTED_TAG}\u001f`, ...kindParams) as { count: number };
+      .get(now, `\u001f${APPROVAL_PENDING_TAG}\u001f`, `\u001f${APPROVAL_REJECTED_TAG}\u001f`, ...scopeParams) as { count: number };
     const skipped = Math.max(0, (totalRow?.count ?? 0) - missingRows.length);
 
     let pruned = 0;
     if (!dryRun) {
-      const prunedResult = db
-        .prepare(
-          `DELETE FROM record_embeddings
-           WHERE model = ?
-             AND record_id NOT IN (SELECT id FROM records WHERE deleted_at IS NULL)`,
-        )
-        .run(model);
-      pruned = Number(prunedResult.changes ?? 0);
+      pruned = pruneOrphanEmbeddings(db, model);
     }
 
+    // Group rows by namespace so two namespaces are never mixed into one provider batch.
     const toProcess = missingRows.slice(0, limit);
     if (dryRun || toProcess.length === 0) {
       return {
@@ -936,6 +988,16 @@ export class PathmarkStore {
       };
     }
 
+    const byNamespace = new Map<string, typeof toProcess>();
+    for (const row of toProcess) {
+      const nsKey = extractNamespaceKey(row.tags_json);
+      if (nsKey === "ambiguous") continue;
+      if (typeof targetNamespace === "string" && nsKey !== targetNamespace) continue;
+      const group = byNamespace.get(nsKey) ?? [];
+      group.push(row);
+      byNamespace.set(nsKey, group);
+    }
+
     const upsert = db.prepare(
       `INSERT INTO record_embeddings(record_id, model, content_hash, dims, vector, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -946,26 +1008,28 @@ export class PathmarkStore {
          updated_at = excluded.updated_at`,
     );
     let embedded = 0;
-    for (let offset = 0; offset < toProcess.length; offset += batchSize) {
-      const batch = toProcess.slice(offset, offset + batchSize);
-      const texts = batch.map((row) => embeddingTextForRow(row.text, row.tags_json));
-      const vectors = await embedTexts(this.config, texts, {
-        purpose: "document",
-        timeoutMs: Math.max(this.config.embeddingTimeoutMs ?? 5_000, 30_000),
-      });
-      const stamp = new Date().toISOString();
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        for (let index = 0; index < batch.length; index += 1) {
-          const row = batch[index];
-          const vec = vectors[index];
-          upsert.run(row.id, model, row.content_hash, vec.length, encodeVector(vec), stamp);
-          embedded += 1;
+    for (const group of byNamespace.values()) {
+      for (let offset = 0; offset < group.length; offset += batchSize) {
+        const batch = group.slice(offset, offset + batchSize);
+        const texts = batch.map((row) => embeddingTextForRow(row.text, row.tags_json));
+        const vectors = await embedTexts(this.config, texts, {
+          purpose: "document",
+          timeoutMs: Math.max(this.config.embeddingTimeoutMs ?? 5_000, 30_000),
+        });
+        const stamp = new Date().toISOString();
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          for (let index = 0; index < batch.length; index += 1) {
+            const row = batch[index];
+            const vec = vectors[index];
+            upsert.run(row.id, model, row.content_hash, vec.length, encodeVector(vec), stamp);
+            embedded += 1;
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
         }
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
       }
     }
 
@@ -1997,8 +2061,65 @@ function embeddingTextForRow(text: string, tagsJson: string): string {
   return tags.length > 0 ? `${boundedText}\ntags: ${tags.slice(0, 12).join(", ")}` : boundedText;
 }
 
-const SEMANTIC_MIN_SIMILARITY = 0.25;
+const SEMANTIC_MIN_SIMILARITY = 0.35;
 const RRF_K = 60;
+
+function deleteEmbeddingsForIds(db: DatabaseSync, ids: string[]): void {
+  if (ids.length === 0) return;
+  const del = db.prepare("DELETE FROM record_embeddings WHERE record_id = ?");
+  for (const id of ids) del.run(id);
+}
+
+function pruneOrphanEmbeddings(db: DatabaseSync, model?: string): number {
+  const result = model
+    ? db
+        .prepare(
+          `DELETE FROM record_embeddings
+           WHERE model = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM records
+               WHERE records.id = record_embeddings.record_id
+                 AND records.deleted_at IS NULL
+                 AND records.content_hash = record_embeddings.content_hash
+             )`,
+        )
+        .run(model)
+    : db
+        .prepare(
+          `DELETE FROM record_embeddings
+           WHERE NOT EXISTS (
+             SELECT 1 FROM records
+             WHERE records.id = record_embeddings.record_id
+               AND records.deleted_at IS NULL
+               AND records.content_hash = record_embeddings.content_hash
+           )`,
+        )
+        .run();
+  return Number(result.changes ?? 0);
+}
+
+function isLoopbackUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function extractNamespaceKey(tagsJson: string): string {
+  try {
+    const parsed = JSON.parse(tagsJson) as unknown;
+    if (!Array.isArray(parsed)) return "";
+    const namespaces = parsed.filter((tag): tag is string => typeof tag === "string" && tag.startsWith("namespace:"));
+    if (namespaces.length === 0) return "";
+    if (namespaces.length === 1) return namespaces[0];
+    return "ambiguous";
+  } catch {
+    return "";
+  }
+}
 
 async function semanticSearch(
   db: DatabaseSync,
@@ -2027,7 +2148,7 @@ async function semanticSearch(
     .prepare(
       `SELECT records.*, e.vector AS embedding_vector
        FROM record_embeddings e
-       JOIN records ON records.id = e.record_id
+       JOIN records ON records.id = e.record_id AND e.content_hash = records.content_hash
        WHERE e.model = ?
          AND records.deleted_at IS NULL
          AND (records.expires_at IS NULL OR records.expires_at > ?)${input.filterSql}`,
@@ -2053,7 +2174,7 @@ function fuseLexicalAndSemantic(
   semantic: Array<{ record: PathmarkRecord; similarity: number }>,
   limit: number,
 ): SearchResult[] {
-  const byId = new Map<string, { record: PathmarkRecord; rrf: number; matchedTerms: string[] }>();
+  const byId = new Map<string, { record: PathmarkRecord; rrf: number; matchedTerms: string[]; semanticScore?: number }>();
   for (let index = 0; index < lexical.length; index += 1) {
     const item = lexical[index];
     byId.set(item.record.id, {
@@ -2068,11 +2189,13 @@ function fuseLexicalAndSemantic(
     const existing = byId.get(item.record.id);
     if (existing) {
       existing.rrf += boost;
+      existing.semanticScore = item.similarity;
     } else {
       byId.set(item.record.id, {
         record: item.record,
         rrf: boost,
         matchedTerms: [],
+        semanticScore: item.similarity,
       });
     }
   }
@@ -2082,6 +2205,7 @@ function fuseLexicalAndSemantic(
       score: Number((entry.rrf * 100 + Math.max(-2, Math.min(4, scorePriority(entry.record))) * 0.2).toFixed(4)),
       matchedTerms: entry.matchedTerms,
       retrieval: "hybrid" as const,
+      ...(entry.semanticScore !== undefined ? { semanticScore: Number(entry.semanticScore.toFixed(4)) } : {}),
     }))
     .sort((a, b) => b.score - a.score || b.record.updatedAt.localeCompare(a.record.updatedAt))
     .slice(0, limit);

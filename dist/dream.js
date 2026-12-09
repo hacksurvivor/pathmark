@@ -286,11 +286,33 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
         const { record, created } = await store.proposeConclusion({ ...placed(shown), supersedes: shown.id }, { dedupe: true });
         return { ...base, action: created ? "pending" : "duplicate", id: record.id, supersedes: shown.id, previousText: shown.text };
     }
-    // Prevent near-identical pending/approved duplicates within the same project scope.
+    // Prevent duplicate spam within the same project scope, while preserving newly verified owner evidence:
+    // - If an identical approved conclusion exists, skip as duplicate.
+    // - If an identical pending conclusion exists and this candidate is verified owner-backed (`approve === true`),
+    //   supersede the pending proposal with the approved, cited conclusion so the new evidence isn't discarded.
+    // - If an identical pending conclusion exists with citations and this candidate is also pending (`approve === false`),
+    //   skip as duplicate; if the existing pending one lacks citations and this candidate has them, let it supersede.
     const normalizedCandidate = normalizeForDedupe(candidate.text);
     const duplicate = [...existing.values()].find((item) => normalizeForDedupe(item.text) === normalizedCandidate);
-    if (duplicate)
-        return { ...base, action: "duplicate", id: duplicate.id };
+    if (duplicate) {
+        const duplicateStatus = conclusionApprovalStatus(duplicate);
+        if (duplicateStatus === "approved")
+            return { ...base, action: "duplicate", id: duplicate.id };
+        if (duplicateStatus === "pending") {
+            if (approve) {
+                const promoted = await store.supersede(duplicate.id, { kind: "conclusion", ...placed(duplicate), approval }, { requireStatus: "pending", requireUpdatedAt: duplicate.updatedAt });
+                if (promoted) {
+                    existing.delete(duplicate.id);
+                    existing.set(promoted.id, promoted);
+                    return { ...base, action: "approved", id: promoted.id, supersedes: duplicate.id, previousText: duplicate.text };
+                }
+                // Concurrent edit/decision on the pending record: fall through to addRecord so verified evidence is preserved.
+            }
+            else if ((duplicate.evidenceIds?.length ?? 0) > 0 || candidate.evidenceIds.length === 0) {
+                return { ...base, action: "duplicate", id: duplicate.id };
+            }
+        }
+    }
     // One write: an auto-approved conclusion is never visible as pending, and never replaceable as pending.
     const { record, created } = await store.addRecord({ kind: "conclusion", ...draft, approval }, { dedupe: true });
     if (!created)

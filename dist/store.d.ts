@@ -66,6 +66,7 @@ export declare class PathmarkStore {
         tags?: string[];
         limit?: number;
         offset?: number;
+        orderBy?: "updatedAt" | "snapshotPriority";
     }): Promise<PathmarkRecord[]>;
     proposeConclusion(input: Omit<PathmarkRecordDraft, "kind" | "approval">, options?: AddRecordsOptions): Promise<{
         record: PathmarkRecord;
@@ -138,6 +139,9 @@ export declare class PathmarkStore {
     syncEmbeddings(options?: {
         limit?: number;
         kind?: PathmarkRecordKind;
+        namespace?: string;
+        allNamespaces?: boolean;
+        allowRemoteMultiNamespace?: boolean;
         batchSize?: number;
         dryRun?: boolean;
     }): Promise<EmbeddingSyncResult>;
