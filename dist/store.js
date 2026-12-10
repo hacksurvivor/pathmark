@@ -179,6 +179,7 @@ export class PathmarkStore {
         const status = input.status ?? "approved";
         const tagFilter = normalizeTags(input.tags ?? []);
         const anyTagFilter = normalizeTags(input.anyTags ?? []);
+        const excludeTagFilter = normalizeTags(input.excludeTags ?? []);
         const excludePrefixes = (input.excludeTagPrefixes ?? []).map((prefix) => prefix.trim().toLowerCase()).filter(Boolean);
         const clauses = ["kind = 'conclusion'", "deleted_at IS NULL", "(expires_at IS NULL OR expires_at > ?)"];
         const parameters = [new Date().toISOString()];
@@ -202,6 +203,10 @@ export class PathmarkStore {
             clauses.push(`(${anyTagFilter.map(() => "instr(tags_key, ?) > 0").join(" OR ")})`);
             for (const tag of anyTagFilter)
                 parameters.push(`\u001f${tag}\u001f`);
+        }
+        for (const tag of excludeTagFilter) {
+            clauses.push("instr(tags_key, ?) = 0");
+            parameters.push(`\u001f${tag}\u001f`);
         }
         for (const prefix of excludePrefixes) {
             clauses.push("instr(tags_key, ?) = 0");
@@ -476,6 +481,7 @@ export class PathmarkStore {
         const queryTerms = tokenizeSearchText(input.query);
         const find = db.prepare("SELECT * FROM records WHERE id = ? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)");
         const results = [];
+        const matchedRows = [];
         for (const id of ids) {
             const row = find.get(id, now);
             if (!row)
@@ -487,9 +493,53 @@ export class PathmarkStore {
                 continue;
             if (!isRecallableRecord(record))
                 continue;
+            matchedRows.push({ record, contentHash: row.content_hash });
             results.push(scoreRecord(record, queryTerms));
         }
-        return results;
+        const embeddingModel = input.query.trim() ? effectiveEmbeddingModel(this.config) : undefined;
+        if (!embeddingModel || matchedRows.length === 0)
+            return results;
+        const hasRow = db.prepare("SELECT 1 FROM record_embeddings WHERE model = ? LIMIT 1").get(embeddingModel);
+        if (!hasRow)
+            return results;
+        let queryVector;
+        try {
+            [queryVector] = await embedTexts(this.config, [input.query], {
+                purpose: "query",
+                timeoutMs: this.config.embeddingTimeoutMs ?? 5_000,
+            });
+        }
+        catch {
+            return results;
+        }
+        if (!queryVector || queryVector.length === 0)
+            return results;
+        const findEmbedding = db.prepare("SELECT vector FROM record_embeddings WHERE record_id = ? AND model = ? AND content_hash = ?");
+        const semanticById = new Map();
+        for (const { record, contentHash } of matchedRows) {
+            const embRow = findEmbedding.get(record.id, embeddingModel, contentHash);
+            if (!embRow || !(embRow.vector instanceof Uint8Array))
+                continue;
+            const similarity = cosineSimilarityNormalized(queryVector, decodeVector(embRow.vector));
+            if (similarity >= SEMANTIC_MIN_SIMILARITY)
+                semanticById.set(record.id, similarity);
+        }
+        if (semanticById.size === 0)
+            return results;
+        const lexicalMatched = results
+            .filter((item) => item.matchedTerms.length > 0)
+            .sort((a, b) => b.score - a.score || b.record.createdAt.localeCompare(a.record.createdAt));
+        const semanticRanked = matchedRows
+            .filter(({ record }) => semanticById.has(record.id))
+            .map(({ record }) => ({ record, similarity: semanticById.get(record.id) }))
+            .sort((a, b) => b.similarity - a.similarity || b.record.updatedAt.localeCompare(a.record.updatedAt));
+        const fused = fuseLexicalAndSemantic(lexicalMatched, semanticRanked, results.length);
+        const fusedIds = new Set(fused.map((item) => item.record.id));
+        for (const item of results) {
+            if (!fusedIds.has(item.record.id))
+                fused.push(item);
+        }
+        return fused;
     }
     async update(id, patch) {
         await this.ensureReady();

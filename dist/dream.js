@@ -289,17 +289,19 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
     // Prevent duplicate spam within the same project scope, while preserving newly verified owner evidence
     // and respecting the invariant that a pending proposal is never retired by dream:
     const normalizedCandidate = normalizeForDedupe(candidate.text);
-    const duplicate = [...existing.values()].find((item) => normalizeForDedupe(item.text) === normalizedCandidate);
-    if (duplicate) {
-        const duplicateStatus = conclusionApprovalStatus(duplicate);
-        if (duplicateStatus === "approved")
-            return { ...base, action: "duplicate", id: duplicate.id };
-        if (duplicateStatus === "pending") {
+    const duplicates = [...existing.values()].filter((item) => normalizeForDedupe(item.text) === normalizedCandidate);
+    if (duplicates.length > 0) {
+        const approvedDup = duplicates.find((item) => conclusionApprovalStatus(item) === "approved");
+        if (approvedDup)
+            return { ...base, action: "duplicate", id: approvedDup.id };
+        const pendingDups = duplicates.filter((item) => conclusionApprovalStatus(item) === "pending");
+        if (pendingDups.length > 0) {
             if (approve) {
-                // If the pending duplicate was replacing an approved fact, supersede that original approved fact directly
-                // so contradictory approved facts never coexist, while leaving the pending proposal untouched.
-                if (duplicate.supersedes) {
-                    const orig = existing.get(duplicate.supersedes);
+                // Check ALL matching pending proposals for a replacement target (`supersedes`), so a newer standalone
+                // pending duplicate cannot hide an older pending replacement of a live approved fact.
+                const withTarget = pendingDups.find((item) => Boolean(item.supersedes));
+                if (withTarget?.supersedes) {
+                    const orig = existing.get(withTarget.supersedes);
                     const currentOrig = orig ? await store.get(orig.id) : undefined;
                     const origLive = Boolean(orig &&
                         currentOrig &&
@@ -318,10 +320,13 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
                     const { record, created } = await store.proposeConclusion(currentOrig && currentOrig.kind === "conclusion" ? { ...placed(currentOrig), supersedes: currentOrig.id } : draft, { dedupe: true });
                     return { ...base, action: created ? "pending" : "duplicate", id: record.id };
                 }
-                // Pending duplicate has no supersedes target: fall through to write the verified approved conclusion beside it.
+                // None of the pending duplicates has a supersedes target: fall through to write the verified approved conclusion.
             }
-            else if ((duplicate.evidenceIds?.length ?? 0) > 0 || candidate.evidenceIds.length === 0) {
-                return { ...base, action: "duplicate", id: duplicate.id };
+            else {
+                const citedPending = pendingDups.find((item) => (item.evidenceIds?.length ?? 0) > 0);
+                if (citedPending || candidate.evidenceIds.length === 0) {
+                    return { ...base, action: "duplicate", id: (citedPending ?? pendingDups[0]).id };
+                }
             }
         }
     }

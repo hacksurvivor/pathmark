@@ -65,6 +65,7 @@ export declare class PathmarkStore {
         status?: PathmarkApprovalStatus;
         tags?: string[];
         anyTags?: string[];
+        excludeTags?: string[];
         excludeTagPrefixes?: string[];
         limit?: number;
         offset?: number;

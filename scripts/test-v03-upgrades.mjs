@@ -298,6 +298,12 @@ async function testDreamDedupePreservesVerifiedOwnerEvidence() {
       supersedes: orig.id,
     })
   ).record;
+  // Add a standalone pending duplicate with identical text BEFORE/AFTER to prove it never hides the replacement target.
+  await store.proposeConclusion({
+    text: "Use port 4000 for delta.",
+    tags: ["project:delta2", "decision", "extra-tag"],
+    source: "standalone-dup",
+  });
   const evPort1 = await store.add({
     kind: "memory",
     text: "We switched delta to port 4000.",
@@ -463,6 +469,15 @@ async function testSnapshotPrioritySurvivesLargeHistory() {
     updatedAt: "2026-10-03T00:00:00.000Z",
     approval: approved,
   });
+  await store.add({
+    kind: "conclusion",
+    text: "AGENT_UNSCOPED_KEEP: verify build before reporting done",
+    tags: ["decision"],
+    source: "test",
+    createdAt: "2026-10-04T00:00:00.000Z",
+    updatedAt: "2026-10-04T00:00:00.000Z",
+    approval: approved,
+  });
   // Insert 220 newer routine conclusions in project:demo + 220 high-priority decisions in an unrelated project.
   const bulk = [];
   for (let i = 0; i < 220; i += 1) {
@@ -495,6 +510,25 @@ async function testSnapshotPrioritySurvivesLargeHistory() {
   const projOnly = snap.records.filter((r) => r.tags.includes("project:demo"));
   assert.equal(projOnly[0].text.includes("PINNED_CORE_RULE"), true, "pinned ranks first in PROJECT section");
   assert.equal(projOnly[1].text.includes("DECISION_CORE"), true, "decision ranks second in PROJECT section");
+
+  // Add 205 short user-profile records (no project tag) and verify AGENT unscoped SQL excludes USER tags before LIMIT.
+  const userBulk = [];
+  for (let i = 0; i < 205; i += 1) {
+    const ts = new Date(Date.parse("2026-12-05T00:00:00.000Z") + i * 60_000).toISOString();
+    userBulk.push({
+      id: `u${i}`,
+      kind: "conclusion",
+      text: `U${i}`,
+      tags: ["user-profile", "decision"],
+      source: "test",
+      createdAt: ts,
+      updatedAt: ts,
+      approval: approved,
+    });
+  }
+  await store.addRecords(userBulk);
+  const agentSnap = await buildMemorySnapshot(store, { scopeTags: [], charLimit: 12_000 });
+  assert.equal(agentSnap.context.includes("AGENT_UNSCOPED_KEEP"), true, "unscoped AGENT fact is not crowded out by 205 USER-tagged records");
 }
 
 async function testApplyAliasesPreservesMalformedLinesAndVacuums() {
@@ -622,10 +656,22 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
     source: "test",
     approval: approved,
   });
+  // Add 60 equally relevant simulator conclusions in another project to prove effective-scope filtering happens before limit.
+  const otherSimBulk = [];
+  for (let i = 0; i < 60; i += 1) {
+    otherSimBulk.push({
+      kind: "conclusion",
+      text: `Other project simulator rule #${i}: shut down simulator`,
+      tags: ["project:other", "decision"],
+      source: "test",
+      approval: approved,
+    });
+  }
+  await store.addRecords(otherSimBulk);
 
   // Default embed only embeds unnamespaced records (never sends client-a or client-b).
-  const defaultSynced = await store.syncEmbeddings({ limit: 50 });
-  assert.equal(defaultSynced.embedded, 4);
+  const defaultSynced = await store.syncEmbeddings({ limit: 200 });
+  assert.equal(defaultSynced.embedded, 64);
   assert.equal(seenBatches.flat().some((t) => t.includes("Client Alpha") || t.includes("Client Beta")), false);
 
   // Ambiguous record must not stall --namespace=client-a --limit=1.
@@ -649,7 +695,8 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
   );
   await assert.rejects(() => remoteStore.syncEmbeddings({ allNamespaces: true }), /non-loopback/);
 
-  // Cross-lingual Russian -> English survives BOTH store.search AND relevance / answerMemory (including inherited scope)!
+  // Cross-lingual Russian -> English survives BOTH store.search AND relevance / answerMemory (including inherited scope
+  // behind 60 equally relevant records in another project)!
   const crossResults = await store.search({ query: "когда сброс лимита квот", tags: ["project:fleet"] });
   assert.equal(crossResults.some((r) => r.record.id === quotaRec.id && r.retrieval === "hybrid" && r.semanticScore >= 0.9), true);
   const filtered = selectRelevantResultsByIntent(crossResults, "когда сброс лимита квот", 5);
@@ -664,8 +711,31 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
   assert.equal(
     inheritedAnswer.records.some((r) => r.id === inheritedConc.id),
     true,
-    "answerMemory preserves inherited-scope cross-lingual semantic matches",
+    "answerMemory preserves inherited-scope cross-lingual semantic matches behind 60 unrelated project hits",
   );
+
+  // Reranker must never receive records from a foreign namespace during namespace-scoped recall.
+  const rerankLog = path.join(temp, "rerank-seen.json");
+  const fakeRerank = path.join(temp, "fake-rerank.mjs");
+  await writeFile(
+    fakeRerank,
+    [
+      "#!/usr/bin/env node",
+      'import { writeFileSync } from "node:fs";',
+      'let stdin = "";',
+      "for await (const chunk of process.stdin) stdin += String(chunk);",
+      "const payload = JSON.parse(stdin);",
+      `writeFileSync(${JSON.stringify(rerankLog)}, JSON.stringify(payload.candidates.map((c) => ({ text: c.text, tags: c.tags }))));`,
+      "process.stdout.write(JSON.stringify({ ids: payload.candidates.map((c) => c.id) }));",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(fakeRerank, 0o755);
+  const rerankCfg = { ...cfg, rerankCommand: fakeRerank };
+  const rerankStore = new PathmarkStore(rerankCfg);
+  await answerMemory(rerankStore, rerankCfg, "quota schedule", { tags: ["namespace:client-a"] });
+  const rerankSeen = JSON.parse(await readFile(rerankLog, "utf8"));
+  assert.equal(rerankSeen.some((c) => c.text.includes("Client Beta")), false, "reranker never receives foreign namespace records");
 
   // Editing a conclusion invalidates its stale vector immediately (even without re-embedding).
   await store.update(quotaRec.id, { text: "Completely unrelated gardening note" });

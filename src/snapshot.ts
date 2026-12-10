@@ -56,6 +56,7 @@ export async function buildMemorySnapshot(
     store.listConclusions({
       status: "approved",
       tags: namespaces,
+      excludeTags: [...USER_TAGS],
       excludeTagPrefixes: SCOPE_PREFIXES.filter((prefix) => prefix !== "namespace:"),
       limit: 201,
       orderBy: "snapshotPriority",
