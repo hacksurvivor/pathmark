@@ -273,25 +273,21 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
         // A pending proposal is never retired here: the owner may be approving it on another machine right now, and
         // a newer tombstone would erase that decision on the next merge. The candidate is filed next to it instead.
         if (approve && replacedStatus === "approved") {
-            // Replace now: an approved fact on the owner's word, or an older proposal nobody decided on. Status and revision
-            // are checked again under the write lock, so an approval or edit that lands meanwhile is never overridden.
+            // Replace now: an approved fact on the owner's word. Status and revision are checked again under the write lock,
+            // so an approval or edit that lands meanwhile is never overridden.
             const record = await store.supersede(shown.id, { kind: "conclusion", ...placed(shown), approval }, { requireStatus: replacedStatus, requireUpdatedAt: shown.updatedAt });
             if (record) {
                 existing.delete(shown.id);
                 existing.set(record.id, record);
-                return { ...base, action: approve ? "superseded" : "superseded_pending", id: record.id, supersedes: shown.id, previousText: shown.text };
+                return { ...base, action: "superseded", id: record.id, supersedes: shown.id, previousText: shown.text };
             }
         }
         // An approved fact is only replaced after review: the proposal carries `supersedes`, and approving it retires the old one.
         const { record, created } = await store.proposeConclusion({ ...placed(shown), supersedes: shown.id }, { dedupe: true });
         return { ...base, action: created ? "pending" : "duplicate", id: record.id, supersedes: shown.id, previousText: shown.text };
     }
-    // Prevent duplicate spam within the same project scope, while preserving newly verified owner evidence:
-    // - If an identical approved conclusion exists, skip as duplicate.
-    // - If an identical pending conclusion exists and this candidate is verified owner-backed (`approve === true`),
-    //   supersede the pending proposal with the approved, cited conclusion so the new evidence isn't discarded.
-    // - If an identical pending conclusion exists with citations and this candidate is also pending (`approve === false`),
-    //   skip as duplicate; if the existing pending one lacks citations and this candidate has them, let it supersede.
+    // Prevent duplicate spam within the same project scope, while preserving newly verified owner evidence
+    // and respecting the invariant that a pending proposal is never retired by dream:
     const normalizedCandidate = normalizeForDedupe(candidate.text);
     const duplicate = [...existing.values()].find((item) => normalizeForDedupe(item.text) === normalizedCandidate);
     if (duplicate) {
@@ -300,13 +296,29 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
             return { ...base, action: "duplicate", id: duplicate.id };
         if (duplicateStatus === "pending") {
             if (approve) {
-                const promoted = await store.supersede(duplicate.id, { kind: "conclusion", ...placed(duplicate), approval }, { requireStatus: "pending", requireUpdatedAt: duplicate.updatedAt });
-                if (promoted) {
-                    existing.delete(duplicate.id);
-                    existing.set(promoted.id, promoted);
-                    return { ...base, action: "approved", id: promoted.id, supersedes: duplicate.id, previousText: duplicate.text };
+                // If the pending duplicate was replacing an approved fact, supersede that original approved fact directly
+                // so contradictory approved facts never coexist, while leaving the pending proposal untouched.
+                if (duplicate.supersedes) {
+                    const orig = existing.get(duplicate.supersedes);
+                    const currentOrig = orig ? await store.get(orig.id) : undefined;
+                    const origLive = Boolean(orig &&
+                        currentOrig &&
+                        currentOrig.kind === "conclusion" &&
+                        conclusionApprovalStatus(currentOrig) === "approved" &&
+                        currentOrig.updatedAt === orig.updatedAt);
+                    if (orig && origLive) {
+                        const replaced = await store.supersede(orig.id, { kind: "conclusion", ...placed(orig), approval }, { requireStatus: "approved", requireUpdatedAt: orig.updatedAt });
+                        if (replaced) {
+                            existing.delete(orig.id);
+                            existing.set(replaced.id, replaced);
+                            return { ...base, action: "superseded", id: replaced.id, supersedes: orig.id, previousText: orig.text };
+                        }
+                    }
+                    // Original target changed or is no longer live: stage pending rather than creating a contradictory approved fact.
+                    const { record, created } = await store.proposeConclusion(currentOrig && currentOrig.kind === "conclusion" ? { ...placed(currentOrig), supersedes: currentOrig.id } : draft, { dedupe: true });
+                    return { ...base, action: created ? "pending" : "duplicate", id: record.id };
                 }
-                // Concurrent edit/decision on the pending record: fall through to addRecord so verified evidence is preserved.
+                // Pending duplicate has no supersedes target: fall through to write the verified approved conclusion beside it.
             }
             else if ((duplicate.evidenceIds?.length ?? 0) > 0 || candidate.evidenceIds.length === 0) {
                 return { ...base, action: "duplicate", id: duplicate.id };

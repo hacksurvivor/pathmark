@@ -294,6 +294,8 @@ export class PathmarkStore {
   async listConclusions(input: {
     status?: PathmarkApprovalStatus;
     tags?: string[];
+    anyTags?: string[];
+    excludeTagPrefixes?: string[];
     limit?: number;
     offset?: number;
     orderBy?: "updatedAt" | "snapshotPriority";
@@ -301,6 +303,8 @@ export class PathmarkStore {
     const db = await this.database();
     const status = input.status ?? "approved";
     const tagFilter = normalizeTags(input.tags ?? []);
+    const anyTagFilter = normalizeTags(input.anyTags ?? []);
+    const excludePrefixes = (input.excludeTagPrefixes ?? []).map((prefix) => prefix.trim().toLowerCase()).filter(Boolean);
     const clauses = ["kind = 'conclusion'", "deleted_at IS NULL", "(expires_at IS NULL OR expires_at > ?)"];
     const parameters: Array<string | number> = [new Date().toISOString()];
     if (status === "pending") {
@@ -316,6 +320,14 @@ export class PathmarkStore {
     for (const tag of tagFilter) {
       clauses.push("instr(tags_key, ?) > 0");
       parameters.push(`\u001f${tag}\u001f`);
+    }
+    if (anyTagFilter.length > 0) {
+      clauses.push(`(${anyTagFilter.map(() => "instr(tags_key, ?) > 0").join(" OR ")})`);
+      for (const tag of anyTagFilter) parameters.push(`\u001f${tag}\u001f`);
+    }
+    for (const prefix of excludePrefixes) {
+      clauses.push("instr(tags_key, ?) = 0");
+      parameters.push(`\u001f${prefix}`);
     }
     const limit = Math.max(1, Math.min(input.limit ?? 50, 501));
     const offset = Math.max(0, Math.min(input.offset ?? 0, 1_000_000));
@@ -365,6 +377,7 @@ export class PathmarkStore {
     patch: {
       text?: string;
       tags?: string[];
+      evidenceIds?: string[];
       decidedBy?: string;
       note?: string;
       inheritPlacement?: boolean;
@@ -406,11 +419,16 @@ export class PathmarkStore {
         source: existing.source,
         updatedAt: existing.updatedAt,
       };
+      const mergedEvidenceIds =
+        patch.evidenceIds !== undefined
+          ? normalizeEvidenceIds([...(existing.evidenceIds ?? []), ...patch.evidenceIds])
+          : existing.evidenceIds;
       const updated: PathmarkRecord = {
         ...existing,
         text,
         tags,
         updatedAt: now,
+        ...(mergedEvidenceIds && mergedEvidenceIds.length > 0 ? { evidenceIds: mergedEvidenceIds } : {}),
         approval: {
           status,
           proposedAt: existing.approval?.proposedAt ?? existing.createdAt,
@@ -975,15 +993,22 @@ export class PathmarkStore {
       pruned = pruneOrphanEmbeddings(db, model);
     }
 
-    // Group rows by namespace so two namespaces are never mixed into one provider batch.
-    const toProcess = missingRows.slice(0, limit);
+    // Filter out ambiguous (multi-namespace) or out-of-scope rows BEFORE applying `limit` and computing `remaining`,
+    // so an ambiguous high-priority record can never consume the batch slot and stall eligible rows behind it.
+    const eligibleRows = missingRows.filter((row) => {
+      const nsKey = extractNamespaceKey(row.tags_json);
+      if (nsKey === "ambiguous") return false;
+      if (typeof targetNamespace === "string" && nsKey !== targetNamespace) return false;
+      return true;
+    });
+    const toProcess = eligibleRows.slice(0, limit);
     if (dryRun || toProcess.length === 0) {
       return {
         model,
         embedded: 0,
         skipped,
         pruned,
-        remaining: missingRows.length,
+        remaining: eligibleRows.length,
         dryRun,
       };
     }
@@ -991,8 +1016,6 @@ export class PathmarkStore {
     const byNamespace = new Map<string, typeof toProcess>();
     for (const row of toProcess) {
       const nsKey = extractNamespaceKey(row.tags_json);
-      if (nsKey === "ambiguous") continue;
-      if (typeof targetNamespace === "string" && nsKey !== targetNamespace) continue;
       const group = byNamespace.get(nsKey) ?? [];
       group.push(row);
       byNamespace.set(nsKey, group);
@@ -1038,7 +1061,7 @@ export class PathmarkStore {
       embedded,
       skipped,
       pruned,
-      remaining: Math.max(0, missingRows.length - embedded),
+      remaining: Math.max(0, eligibleRows.length - embedded),
       dryRun: false,
     };
   }

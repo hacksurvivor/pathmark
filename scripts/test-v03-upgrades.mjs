@@ -106,7 +106,14 @@ async function testAntigravitySynthesisIsolationAndFallback() {
   assert.ok(settingsIdx >= 0);
   const settings = JSON.parse(captured.argv[settingsIdx + 1]);
   assert.equal(settings.toolPermission, "strict");
-  assert.deepEqual(settings.permissions.deny, ["*"]);
+  assert.deepEqual(settings.permissions.deny, [
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "mcp(*)",
+  ]);
 
   // Second call skips claude immediately and goes straight to antigravity.
   const second = await synthesizeWithCommand({
@@ -272,7 +279,66 @@ async function testDreamDedupePreservesVerifiedOwnerEvidence() {
   const approved = await store.listConclusions({ status: "approved", tags: ["project:delta"] });
   assert.equal(approved.length, 1);
   assert.equal(approved[0].evidenceIds?.includes(ev1.id), true, "new verified evidence citation is preserved");
-  assert.equal((await store.get(pendingUncited.id)), undefined, "old uncited pending duplicate is superseded");
+  assert.ok(await store.get(pendingUncited.id), "existing pending proposal is never retired by dream");
+
+  // Also verify when a pending replacement matches a verified candidate, the original approved fact is retired
+  // (no contradictory approved facts coexist), while the pending proposal stays untouched.
+  const orig = await store.add({
+    kind: "conclusion",
+    text: "Use port 3000 for delta.",
+    tags: ["project:delta2", "decision"],
+    source: "seed",
+    approval: { status: "approved", proposedAt: now, decidedAt: now },
+  });
+  const pendingReplace = (
+    await store.proposeConclusion({
+      text: "Use port 4000 for delta.",
+      tags: ["project:delta2", "decision"],
+      source: "old-dream",
+      supersedes: orig.id,
+    })
+  ).record;
+  const evPort1 = await store.add({
+    kind: "memory",
+    text: "We switched delta to port 4000.",
+    tags: ["project:delta2", "role-user", "codex-raw"],
+    source: "hook",
+    createdAt: now,
+  });
+  const evPort2 = await store.add({
+    kind: "memory",
+    text: "Confirmed, delta runs on port 4000 now.",
+    tags: ["project:delta2", "role-user", "codex-raw"],
+    source: "hook",
+    createdAt: now,
+  });
+  const fakeReplace = path.join(temp, "fake-dream-replace.mjs");
+  await writeFile(
+    fakeReplace,
+    [
+      "#!/usr/bin/env node",
+      'let stdin = "";',
+      "for await (const chunk of process.stdin) stdin += String(chunk);",
+      'if (stdin.includes("Verification task.")) {',
+      '  process.stdout.write(JSON.stringify({ supported: true }));',
+      "} else {",
+      `  process.stdout.write(JSON.stringify({ conclusions: [{ text: "Use port 4000 for delta.", tags: ["decision"], evidenceIds: [${JSON.stringify(evPort1.id)}, ${JSON.stringify(evPort2.id)}], confidence: 0.95 }] }));`,
+      "}",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(fakeReplace, 0o755);
+  const repRes = await dreamMemory(store, baseConfig({ storeDir, synthesisProvider: "command", chatCommand: fakeReplace }), {
+    apply: true,
+    autoApprove: true,
+    projects: ["delta2"],
+  });
+  assert.equal(repRes.projects[0].changes[0].action, "superseded");
+  const liveDelta2 = await store.listConclusions({ status: "approved", tags: ["project:delta2"] });
+  assert.equal(liveDelta2.length, 1, "original approved fact is retired so no contradictory approved facts coexist");
+  assert.equal(liveDelta2[0].text, "Use port 4000 for delta.");
+  assert.equal(await store.get(orig.id), undefined, "original contradictory fact is tombstoned");
+  assert.ok(await store.get(pendingReplace.id), "pending replacement itself is never retired by dream");
 }
 
 async function testAntigravityHooksAndSetup() {
@@ -294,6 +360,15 @@ async function testAntigravityHooksAndSetup() {
     true,
     "setup antigravity passes configured PATHMARK_STORE_DIR to hook commands too",
   );
+  // Literal $HOME in store dir must be single-quoted so the shell does not expand it.
+  const dollarRes = spawnSync(process.execPath, ["dist/index.js", "setup", "antigravity", "--json"], {
+    cwd: process.cwd(),
+    env: { ...env, PATHMARK_STORE_DIR: "/tmp/$HOME/literal-store" },
+    encoding: "utf8",
+  });
+  assert.equal(dollarRes.status, 0, dollarRes.stderr);
+  const dollarCmd = JSON.parse(dollarRes.stdout).config.hooks.pathmark.SessionStart[0].command;
+  assert.equal(dollarCmd.includes("'/tmp/$HOME/literal-store'"), true, "paths containing $ are single-quoted literally");
 
   const pre0 = runHook("before-agent", {
     conversationId: "conv-agy-1",
@@ -379,7 +454,16 @@ async function testSnapshotPrioritySurvivesLargeHistory() {
     updatedAt: "2026-10-02T00:00:00.000Z",
     approval: approved,
   });
-  // Insert 220 newer routine conclusions (more than the 200 scoped SQL limit) to prove SQL orders by priority before LIMIT.
+  await store.add({
+    kind: "conclusion",
+    text: "USER_PREF_KEEP: always reply concisely",
+    tags: ["user-profile"],
+    source: "test",
+    createdAt: "2026-10-03T00:00:00.000Z",
+    updatedAt: "2026-10-03T00:00:00.000Z",
+    approval: approved,
+  });
+  // Insert 220 newer routine conclusions in project:demo + 220 high-priority decisions in an unrelated project.
   const bulk = [];
   for (let i = 0; i < 220; i += 1) {
     const ts = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 60_000).toISOString();
@@ -392,14 +476,25 @@ async function testSnapshotPrioritySurvivesLargeHistory() {
       updatedAt: ts,
       approval: approved,
     });
+    bulk.push({
+      kind: "conclusion",
+      text: `OTHER_PROJECT_DECISION_${i}: unrelated high priority`,
+      tags: ["project:other", "decision"],
+      source: "test",
+      createdAt: ts,
+      updatedAt: ts,
+      approval: approved,
+    });
   }
   await store.addRecords(bulk);
 
-  const snap = await buildMemorySnapshot(store, { scopeTags: ["project:demo"], charLimit: 600 });
+  const snap = await buildMemorySnapshot(store, { scopeTags: ["project:demo"], charLimit: 800 });
+  assert.equal(snap.context.includes("USER_PREF_KEEP"), true, "unrelated project decisions never crowd out USER section");
   assert.equal(snap.context.includes("PINNED_CORE_RULE"), true, "pinned fact survives >200 newer routine facts");
   assert.equal(snap.context.includes("DECISION_CORE"), true, "decision fact survives >200 newer routine facts");
-  assert.equal(snap.records[0].text.includes("PINNED_CORE_RULE"), true, "pinned ranks first");
-  assert.equal(snap.records[1].text.includes("DECISION_CORE"), true, "decision ranks second");
+  const projOnly = snap.records.filter((r) => r.tags.includes("project:demo"));
+  assert.equal(projOnly[0].text.includes("PINNED_CORE_RULE"), true, "pinned ranks first in PROJECT section");
+  assert.equal(projOnly[1].text.includes("DECISION_CORE"), true, "decision ranks second in PROJECT section");
 }
 
 async function testApplyAliasesPreservesMalformedLinesAndVacuums() {
@@ -497,20 +592,56 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
   });
   await store.proposeConclusion({ text: "Pending unapproved quota note", tags: ["project:fleet"], source: "test" });
 
+  // Ambiguous multi-namespace record must NOT consume the limit slot or stall eligible records behind it.
+  await store.add({
+    kind: "conclusion",
+    text: "Ambiguous dual-namespace high-priority record",
+    tags: ["project:fleet", "namespace:client-a", "namespace:client-b", "decision"],
+    source: "test",
+    approval: approved,
+  });
+  const alphaEligible = await store.add({
+    kind: "conclusion",
+    text: "Client Alpha eligible quota schedule",
+    tags: ["project:fleet", "namespace:client-a"],
+    source: "test",
+    approval: approved,
+  });
+  // Inherited-scope conclusion (no project:fleet tag directly, inherits project:fleet from evidence).
+  const scopedEv = await store.add({
+    kind: "memory",
+    text: "fleet evidence note",
+    tags: ["project:fleet", "role-user"],
+    source: "test",
+  });
+  const inheritedConc = await store.add({
+    kind: "conclusion",
+    text: "Shut down booted iOS simulator immediately after verification",
+    tags: ["decision"],
+    evidenceIds: [scopedEv.id],
+    source: "test",
+    approval: approved,
+  });
+
   // Default embed only embeds unnamespaced records (never sends client-a or client-b).
   const defaultSynced = await store.syncEmbeddings({ limit: 50 });
-  assert.equal(defaultSynced.embedded, 2);
+  assert.equal(defaultSynced.embedded, 4);
   assert.equal(seenBatches.flat().some((t) => t.includes("Client Alpha") || t.includes("Client Beta")), false);
+
+  // Ambiguous record must not stall --namespace=client-a --limit=1.
+  const alphaOne = await store.syncEmbeddings({ namespace: "client-a", limit: 1 });
+  assert.equal(alphaOne.embedded, 1, "ambiguous multi-namespace row does not consume the limit slot");
+  assert.equal(alphaOne.remaining, 1, "remaining excludes ambiguous records");
+  const alphaTwo = await store.syncEmbeddings({ namespace: "client-a", limit: 1 });
+  assert.equal(alphaTwo.embedded, 1);
+  assert.equal(alphaTwo.remaining, 0);
+  assert.ok(alphaEligible.id);
 
   // --all-namespaces groups by namespace so client-a and client-b are never in the same batch.
   seenBatches.length = 0;
   const allSynced = await store.syncEmbeddings({ limit: 50, allNamespaces: true });
-  assert.equal(allSynced.embedded, 2);
-  assert.equal(
-    seenBatches.every((batch) => !(batch.some((t) => t.includes("Client Alpha")) && batch.some((t) => t.includes("Client Beta")))),
-    true,
-    "different namespaces never share one embedding payload",
-  );
+  assert.equal(allSynced.embedded, 1);
+  assert.equal(allSynced.remaining, 0, "ambiguous record is never counted as remaining");
 
   // Remote non-loopback endpoint refuses --all-namespaces without explicit opt-in.
   const remoteStore = new PathmarkStore(
@@ -518,7 +649,7 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
   );
   await assert.rejects(() => remoteStore.syncEmbeddings({ allNamespaces: true }), /non-loopback/);
 
-  // Cross-lingual Russian -> English survives BOTH store.search AND relevance / answerMemory!
+  // Cross-lingual Russian -> English survives BOTH store.search AND relevance / answerMemory (including inherited scope)!
   const crossResults = await store.search({ query: "когда сброс лимита квот", tags: ["project:fleet"] });
   assert.equal(crossResults.some((r) => r.record.id === quotaRec.id && r.retrieval === "hybrid" && r.semanticScore >= 0.9), true);
   const filtered = selectRelevantResultsByIntent(crossResults, "когда сброс лимита квот", 5);
@@ -528,6 +659,12 @@ async function testHybridSemanticSearchRecallNamespacesAndInvalidation() {
     answered.records.some((r) => r.id === quotaRec.id),
     true,
     "answerMemory returns cross-lingual semantic conclusion",
+  );
+  const inheritedAnswer = await answerMemory(store, cfg, "выключать симулятор после проверки", { tags: ["project:fleet"] });
+  assert.equal(
+    inheritedAnswer.records.some((r) => r.id === inheritedConc.id),
+    true,
+    "answerMemory preserves inherited-scope cross-lingual semantic matches",
   );
 
   // Editing a conclusion invalidates its stale vector immediately (even without re-embedding).

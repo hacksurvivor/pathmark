@@ -360,6 +360,6 @@ function renderGuide(guide) {
 function shellQuote(value) {
     if (/^[A-Za-z0-9_./:@-]+$/.test(value))
         return value;
-    return JSON.stringify(value);
+    return `'${value.replaceAll("'", "'\\''")}'`;
 }
 //# sourceMappingURL=setup.js.map

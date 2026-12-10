@@ -64,6 +64,8 @@ export declare class PathmarkStore {
     listConclusions(input?: {
         status?: PathmarkApprovalStatus;
         tags?: string[];
+        anyTags?: string[];
+        excludeTagPrefixes?: string[];
         limit?: number;
         offset?: number;
         orderBy?: "updatedAt" | "snapshotPriority";
@@ -75,6 +77,7 @@ export declare class PathmarkStore {
     decideConclusion(id: string, status: "approved" | "rejected", patch?: {
         text?: string;
         tags?: string[];
+        evidenceIds?: string[];
         decidedBy?: string;
         note?: string;
         inheritPlacement?: boolean;

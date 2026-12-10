@@ -61,6 +61,9 @@ async function relevantConclusionSearch(store, query, limit, tags) {
     }
     const direct = await relevantKindCandidates(store, query, limit, tags, "conclusion");
     const nonInheritedTags = tags.filter((tag) => !isInheritableScopeTag(tag));
+    const broadCandidates = query.trim()
+        ? await relevantKindCandidates(store, query, Math.max(limit * 4, 40), nonInheritedTags, "conclusion")
+        : [];
     const broader = (await store.all({ kind: "conclusion" }))
         .filter((record) => isApprovedConclusion(record) &&
         nonInheritedTags.every((tag) => record.tags.includes(tag)) &&
@@ -69,10 +72,18 @@ async function relevantConclusionSearch(store, query, limit, tags) {
         !isUnsafeMemoryText(record.text))
         .map((record) => ({ record, score: 0, matchedTerms: [], retrieval: "lexical" }));
     const merged = new Map();
-    for (const result of [...direct, ...broader]) {
+    for (const result of [...direct, ...broadCandidates, ...broader]) {
         const existing = merged.get(result.record.id);
-        if (!existing || result.score > existing.score)
-            merged.set(result.record.id, result);
+        if (!existing ||
+            result.score > existing.score ||
+            (result.semanticScore !== undefined && (existing.semanticScore === undefined || result.semanticScore > existing.semanticScore))) {
+            merged.set(result.record.id, {
+                ...result,
+                ...(existing?.semanticScore !== undefined && result.semanticScore === undefined
+                    ? { retrieval: "hybrid", semanticScore: existing.semanticScore }
+                    : {}),
+            });
+        }
     }
     const evidenceIds = [...merged.values()]
         .filter((result) => requestedInheritedScopes.some((tag) => !result.record.tags.includes(tag)))
@@ -86,7 +97,9 @@ async function relevantConclusionSearch(store, query, limit, tags) {
         if (conclusionMatchesEffectiveTags(result.record, tags, evidenceCache))
             scoped.push(result);
     }
-    const directById = new Map(direct.map((result) => [result.record.id, result]));
+    const semanticById = new Map(scoped
+        .filter((result) => result.retrieval === "hybrid" && result.semanticScore !== undefined)
+        .map((result) => [result.record.id, result]));
     const scopedIds = scoped.map((result) => result.record.id);
     const rescored = [];
     for (let index = 0; index < scopedIds.length; index += CONCLUSION_RESCORE_BATCH_SIZE) {
@@ -95,13 +108,13 @@ async function relevantConclusionSearch(store, query, limit, tags) {
             query,
             kind: "conclusion",
         })) {
-            const directHit = directById.get(item.record.id);
-            if (directHit?.retrieval === "hybrid" && directHit.semanticScore !== undefined) {
+            const semanticHit = semanticById.get(item.record.id);
+            if (semanticHit?.semanticScore !== undefined) {
                 rescored.push({
                     ...item,
-                    score: Math.max(item.score, directHit.score),
+                    score: Math.max(item.score, semanticHit.score),
                     retrieval: "hybrid",
-                    semanticScore: directHit.semanticScore,
+                    semanticScore: semanticHit.semanticScore,
                 });
             }
             else {

@@ -213,7 +213,17 @@ async function runAntigravity(config, prompt) {
             allowNonWorkspaceAccess: false,
             disableSlashCommands: true,
             enableTerminalSandbox: true,
-            permissions: { allow: [], deny: ["*"] },
+            permissions: {
+                allow: [],
+                deny: [
+                    "command(*)",
+                    "read_file(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "mcp(*)",
+                ],
+            },
         });
         const args = [
             "--output-format",
