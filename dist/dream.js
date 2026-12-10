@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { conclusionApprovalStatus } from "./approval.js";
-import { synthesizeWithCommand } from "./chat.js";
+import { synthesizeWithCommand, SynthesisUnavailableError } from "./chat.js";
 import { isConsolidationEvidence } from "./consolidate.js";
 import { projectAliases } from "./aliases.js";
 import { isRelayedMessage, isUnsafeMemoryText, RELAYED_TAG } from "./memory-safety.js";
@@ -41,7 +41,7 @@ export async function dreamMemory(store, config, options = {}) {
     if (config.synthesisProvider === "client") {
         return {
             status: "synthesis_provider_required",
-            reason: "A dream runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, command or openai-compatible.",
+            reason: "A dream runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, antigravity, command or openai-compatible.",
         };
     }
     // Evidence that kept failing for a week is given up on (marked reviewed), so it can't block retention forever.
@@ -90,7 +90,11 @@ export async function dreamMemory(store, config, options = {}) {
         .slice(0, maxProjects);
     const conclusions = await store.all({ kind: "conclusion" });
     const results = [];
+    const disabledProviders = new Set();
+    let abortedProviderError;
     for (const scope of queue) {
+        if (abortedProviderError)
+            break;
         const { project, namespace } = scope;
         const result = { project: scope.key, evidenceReviewed: 0, evidenceLeft: 0, batches: 0, dropped: 0, changes: [], errors: [] };
         // Batches that failed before go first, then oldest first.
@@ -120,10 +124,16 @@ export async function dreamMemory(store, config, options = {}) {
                     config,
                     question: dreamInstructions(project, shownConclusions(existing, batch), batch.map((record) => record.id), maxProposals, now),
                     context: batch.map(asSearchResult),
+                    disabledProviders,
                 });
             }
             catch (error) {
-                fail(error instanceof Error ? error.message : String(error));
+                const message = error instanceof Error ? error.message : String(error);
+                fail(message);
+                if (error instanceof SynthesisUnavailableError) {
+                    abortedProviderError = message;
+                    break;
+                }
                 continue;
             }
             if (answer === undefined) {
@@ -145,7 +155,7 @@ export async function dreamMemory(store, config, options = {}) {
                 const ownerBacked = ownerWords.length > 0;
                 let approve = false;
                 if (autoApprove && ownerBacked && candidate.confidence >= AUTO_APPROVE_CONFIDENCE) {
-                    const verdict = await ownerWordsSupport(config, candidate.text, ownerWords);
+                    const verdict = await ownerWordsSupport(config, candidate.text, ownerWords, disabledProviders);
                     if (verdict === "error") {
                         verifyFailed = "verification call failed";
                         break;
@@ -263,18 +273,62 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
         // A pending proposal is never retired here: the owner may be approving it on another machine right now, and
         // a newer tombstone would erase that decision on the next merge. The candidate is filed next to it instead.
         if (approve && replacedStatus === "approved") {
-            // Replace now: an approved fact on the owner's word, or an older proposal nobody decided on. Status and revision
-            // are checked again under the write lock, so an approval or edit that lands meanwhile is never overridden.
+            // Replace now: an approved fact on the owner's word. Status and revision are checked again under the write lock,
+            // so an approval or edit that lands meanwhile is never overridden.
             const record = await store.supersede(shown.id, { kind: "conclusion", ...placed(shown), approval }, { requireStatus: replacedStatus, requireUpdatedAt: shown.updatedAt });
             if (record) {
                 existing.delete(shown.id);
                 existing.set(record.id, record);
-                return { ...base, action: approve ? "superseded" : "superseded_pending", id: record.id, supersedes: shown.id, previousText: shown.text };
+                return { ...base, action: "superseded", id: record.id, supersedes: shown.id, previousText: shown.text };
             }
         }
         // An approved fact is only replaced after review: the proposal carries `supersedes`, and approving it retires the old one.
         const { record, created } = await store.proposeConclusion({ ...placed(shown), supersedes: shown.id }, { dedupe: true });
         return { ...base, action: created ? "pending" : "duplicate", id: record.id, supersedes: shown.id, previousText: shown.text };
+    }
+    // Prevent duplicate spam within the same project scope, while preserving newly verified owner evidence
+    // and respecting the invariant that a pending proposal is never retired by dream:
+    const normalizedCandidate = normalizeForDedupe(candidate.text);
+    const duplicates = [...existing.values()].filter((item) => normalizeForDedupe(item.text) === normalizedCandidate);
+    if (duplicates.length > 0) {
+        const approvedDup = duplicates.find((item) => conclusionApprovalStatus(item) === "approved");
+        if (approvedDup)
+            return { ...base, action: "duplicate", id: approvedDup.id };
+        const pendingDups = duplicates.filter((item) => conclusionApprovalStatus(item) === "pending");
+        if (pendingDups.length > 0) {
+            if (approve) {
+                // Check ALL matching pending proposals for a replacement target (`supersedes`), so a newer standalone
+                // pending duplicate cannot hide an older pending replacement of a live approved fact.
+                const withTarget = pendingDups.find((item) => Boolean(item.supersedes));
+                if (withTarget?.supersedes) {
+                    const orig = existing.get(withTarget.supersedes);
+                    const currentOrig = orig ? await store.get(orig.id) : undefined;
+                    const origLive = Boolean(orig &&
+                        currentOrig &&
+                        currentOrig.kind === "conclusion" &&
+                        conclusionApprovalStatus(currentOrig) === "approved" &&
+                        currentOrig.updatedAt === orig.updatedAt);
+                    if (orig && origLive) {
+                        const replaced = await store.supersede(orig.id, { kind: "conclusion", ...placed(orig), approval }, { requireStatus: "approved", requireUpdatedAt: orig.updatedAt });
+                        if (replaced) {
+                            existing.delete(orig.id);
+                            existing.set(replaced.id, replaced);
+                            return { ...base, action: "superseded", id: replaced.id, supersedes: orig.id, previousText: orig.text };
+                        }
+                    }
+                    // Original target changed or is no longer live: stage pending rather than creating a contradictory approved fact.
+                    const { record, created } = await store.proposeConclusion(currentOrig && currentOrig.kind === "conclusion" ? { ...placed(currentOrig), supersedes: currentOrig.id } : draft, { dedupe: true });
+                    return { ...base, action: created ? "pending" : "duplicate", id: record.id };
+                }
+                // None of the pending duplicates has a supersedes target: fall through to write the verified approved conclusion.
+            }
+            else {
+                const citedPending = pendingDups.find((item) => (item.evidenceIds?.length ?? 0) > 0);
+                if (citedPending || candidate.evidenceIds.length === 0) {
+                    return { ...base, action: "duplicate", id: (citedPending ?? pendingDups[0]).id };
+                }
+            }
+        }
     }
     // One write: an auto-approved conclusion is never visible as pending, and never replaceable as pending.
     const { record, created } = await store.addRecord({ kind: "conclusion", ...draft, approval }, { dedupe: true });
@@ -282,6 +336,9 @@ async function applyCandidate(store, scope, candidate, approve, ownerBacked, own
         return { ...base, action: "duplicate", id: record.id };
     existing.set(record.id, record);
     return { ...base, action: approve ? "approved" : "pending", id: record.id };
+}
+function normalizeForDedupe(text) {
+    return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 // The user's own words: a prompt captured by the hooks (role-user + codex-raw). MCP writes can't set codex-raw.
 export function isOwnerWords(record) {
@@ -296,7 +353,7 @@ export function isOwnerWords(record) {
 }
 // Auto-approval needs a second, narrow check: do the cited words of the user actually say this?
 // Any failure or doubt leaves the conclusion pending.
-async function ownerWordsSupport(config, claim, ownerWords) {
+async function ownerWordsSupport(config, claim, ownerWords, disabledProviders) {
     try {
         const answer = await synthesizeWithCommand({
             config,
@@ -307,6 +364,7 @@ async function ownerWordsSupport(config, claim, ownerWords) {
                 'Return JSON only: {"supported": true} or {"supported": false}.',
             ].join("\n"),
             context: ownerWords.map(asSearchResult),
+            disabledProviders,
         });
         const parsed = parseJsonObject(answer ?? "");
         if (!isObject(parsed) || typeof parsed.supported !== "boolean")

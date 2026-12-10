@@ -47,7 +47,7 @@ export interface CodexHookInput {
 
 // Which harness this hook process captures for. Each hook runs in its own process, so a module setting is enough.
 // `codex-raw` and `codex-session` stay on every capture as the internal capture markers; `harness:` says who it was.
-export type CaptureHarness = "claude-code" | "codex" | "portable";
+export type CaptureHarness = "claude-code" | "codex" | "antigravity" | "portable";
 let captureHarness: CaptureHarness | undefined;
 export function setCaptureHarness(harness: CaptureHarness): void {
   captureHarness = harness;

@@ -1,13 +1,47 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PathmarkConfig, SearchResult } from "./types.js";
+import type { PathmarkConfig, PathmarkSynthesisProvider, SearchResult } from "./types.js";
+
+type ActiveSynthesisProvider = Exclude<PathmarkSynthesisProvider, "client">;
+
+export class SynthesisUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SynthesisUnavailableError";
+  }
+}
+
+const PROVIDER_UNAVAILABLE_PATTERNS = [
+  /weekly limit/i,
+  /rate limit/i,
+  /quota/i,
+  /\b429\b/,
+  /not signed in/i,
+  /please sign in/i,
+  /authentication required/i,
+  /auth(?:entication)?\s+(?:failed|error|expired|needed|required)/i,
+  /login required/i,
+  /invalid[_ ]grant/i,
+  /unauthorized/i,
+  /\b401\b/,
+  /enoent/i,
+  /not found/i,
+  /hit your .*limit/i,
+  /usage limit/i,
+];
+
+export function isProviderUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return PROVIDER_UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(message));
+}
 
 export async function synthesizeWithCommand(input: {
   config: PathmarkConfig;
   question: string;
   context: SearchResult[];
+  disabledProviders?: Set<string>;
 }): Promise<string | undefined> {
   if (input.config.synthesisProvider === "client") return undefined;
 
@@ -31,20 +65,59 @@ export async function synthesizeWithCommand(input: {
     }),
   ].join("\n");
 
-  if (input.config.synthesisProvider === "codex") {
-    return runCodex(input.config, prompt);
+  const chain: ActiveSynthesisProvider[] = [
+    input.config.synthesisProvider,
+    ...(input.config.synthesisFallbacks ?? []).filter((provider) => provider !== input.config.synthesisProvider),
+  ];
+  const disabled = input.disabledProviders;
+  const active = disabled ? chain.filter((provider) => !disabled.has(provider)) : chain;
+  if (active.length === 0) {
+    throw new SynthesisUnavailableError(`All configured synthesis providers are unavailable (${chain.join(", ")})`);
   }
 
-  if (input.config.synthesisProvider === "claude") {
-    return runClaude(input.config, prompt);
+  const errors: string[] = [];
+  let unavailableCount = 0;
+  let sawEmptyReply = false;
+  for (const provider of active) {
+    try {
+      const answer = await runSynthesisProvider(provider, input.config, input.question, prompt);
+      if (answer !== undefined && answer.trim().length > 0) return answer;
+      if (answer !== undefined) {
+        sawEmptyReply = true;
+        errors.push(chain.length > 1 ? `[${provider}] synthesis returned empty reply` : "synthesis returned empty reply");
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push(chain.length > 1 ? `[${provider}] ${detail}` : detail);
+      if (isProviderUnavailableError(error)) {
+        unavailableCount += 1;
+        disabled?.add(provider);
+      }
+    }
   }
-
-  if (input.config.synthesisProvider === "openai-compatible") {
-    return runOpenAiCompatible(input.config, input.question, prompt);
+  const combined = errors.join("; ");
+  if (unavailableCount === active.length && active.length > 0) {
+    throw new SynthesisUnavailableError(combined);
   }
+  if (errors.length > 0) {
+    if (sawEmptyReply && errors.length === 1 && chain.length === 1) return "";
+    throw new Error(combined);
+  }
+  return undefined;
+}
 
-  if (!input.config.chatCommand) return undefined;
-  return runShellCommand(input.config.chatCommand, prompt, input.config.chatTimeoutMs);
+async function runSynthesisProvider(
+  provider: ActiveSynthesisProvider,
+  config: PathmarkConfig,
+  question: string,
+  prompt: string,
+): Promise<string | undefined> {
+  if (provider === "codex") return runCodex(config, prompt);
+  if (provider === "claude") return runClaude(config, prompt);
+  if (provider === "antigravity") return runAntigravity(config, prompt);
+  if (provider === "openai-compatible") return runOpenAiCompatible(config, question, prompt);
+  if (!config.chatCommand) return undefined;
+  return runShellCommand(config.chatCommand, prompt, config.chatTimeoutMs);
 }
 
 async function runCodex(config: PathmarkConfig, prompt: string): Promise<string> {
@@ -132,6 +205,98 @@ function claudeFailureDetail(stdout: string): string | undefined {
 // Claude needs its own auth/provider variables, but never Pathmark's (API keys, export key).
 function withoutPathmarkEnvironment(): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PATHMARK_")));
+}
+
+// Run Antigravity in an isolated temp HOME and empty cwd so user hooks (~/.gemini/config/hooks.json),
+// MCP servers (~/.gemini/config/mcp_config.json), and interactive permissions can never run during synthesis.
+// Only the OAuth token files (if present) are linked into the isolated profile, and strict deny-all tool
+// settings are passed via --settings.
+async function runAntigravity(config: PathmarkConfig, prompt: string): Promise<string> {
+  const isolatedRoot = await mkdtemp(path.join(os.tmpdir(), "pathmark-agy-synthesis-"));
+  const isolatedHome = path.join(isolatedRoot, "home");
+  const isolatedCwd = path.join(isolatedRoot, "cwd");
+  try {
+    const agyCliDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
+    const agyConfigDir = path.join(isolatedHome, ".gemini", "config");
+    await mkdir(agyCliDir, { recursive: true });
+    await mkdir(agyConfigDir, { recursive: true });
+    await mkdir(isolatedCwd, { recursive: true });
+
+    const sourceHome = config.antigravityHome ?? os.homedir();
+    const sourceCliDir = path.join(sourceHome, ".gemini", "antigravity-cli");
+    for (const authFile of ["antigravity-oauth-token", "jetski_state.pbtxt", "installation_id"]) {
+      const src = path.join(sourceCliDir, authFile);
+      try {
+        await access(src);
+        await symlink(src, path.join(agyCliDir, authFile));
+      } catch {
+        // Optional auth/state file absent; agy will report authentication required if needed.
+      }
+    }
+
+    const timeoutSec = Math.max(10, Math.ceil(config.chatTimeoutMs / 1000));
+    const lockedSettings = JSON.stringify({
+      agentMode: "",
+      toolPermission: "strict",
+      allowNonWorkspaceAccess: false,
+      disableSlashCommands: true,
+      enableTerminalSandbox: true,
+      permissions: {
+        allow: [],
+        deny: [
+          "command(*)",
+          "read_file(*)",
+          "write_file(*)",
+          "read_url(*)",
+          "execute_url(*)",
+          "mcp(*)",
+        ],
+      },
+    });
+    const args = [
+      "--output-format",
+      "json",
+      "--disable-slash-commands",
+      "--sandbox",
+      "--settings",
+      lockedSettings,
+      "--effort",
+      "low",
+      "--print-timeout",
+      `${timeoutSec}s`,
+    ];
+    if (config.antigravityModel) args.push("--model", config.antigravityModel);
+    const env = { ...withoutPathmarkEnvironment(), HOME: isolatedHome };
+    return await runCommand(
+      config.antigravityCommand ?? "agy",
+      args,
+      prompt,
+      config.chatTimeoutMs,
+      parseAntigravityJsonAnswer,
+      { env, cwd: isolatedCwd, failureDetail: antigravityFailureDetail },
+    );
+  } finally {
+    await rm(isolatedRoot, { recursive: true, force: true });
+  }
+}
+
+export function parseAntigravityJsonAnswer(stdout: string): string {
+  const trimmed = stdout.trim();
+  const parsed = JSON.parse(trimmed) as { status?: string; response?: unknown; error?: unknown; message?: unknown };
+  if (parsed.status && parsed.status.toUpperCase() !== "SUCCESS") {
+    throw new Error(`Antigravity synthesis failed: ${String(parsed.error ?? parsed.message ?? parsed.status)}`);
+  }
+  return typeof parsed.response === "string" ? parsed.response.trim() : "";
+}
+
+function antigravityFailureDetail(stdout: string): string | undefined {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as { error?: unknown; message?: unknown; response?: unknown };
+    const value = parsed.error ?? parsed.message ?? parsed.response;
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return stdout.trim().slice(0, 300) || undefined;
+  }
 }
 
 async function runOpenAiCompatible(config: PathmarkConfig, question: string, prompt: string): Promise<string> {
@@ -235,6 +400,9 @@ function runCommand(
       const detail = Buffer.concat(stderr).toString("utf8").trim() || failureDetail?.(output) || "";
       reject(new Error(`Synthesis command ${command} exited with code ${code}: ${detail}`));
     });
+    child.stdin.on("error", () => {
+      // Child exited before reading the full prompt (EPIPE); the close handler reports the real failure.
+    });
     child.stdin.end(stdin);
   });
 }
@@ -295,6 +463,9 @@ function runShellCommand(command: string, stdin: string, timeoutMs: number): Pro
           `PATHMARK_CHAT_COMMAND exited with code ${code}: ${Buffer.concat(stderr).toString("utf8").trim()}`,
         ),
       );
+    });
+    child.stdin.on("error", () => {
+      // Child exited before reading the full prompt (EPIPE); the close handler reports the real failure.
     });
     child.stdin.end(stdin);
   });

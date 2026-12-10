@@ -1,5 +1,5 @@
 import { conclusionApprovalStatus } from "./approval.js";
-import { synthesizeWithCommand } from "./chat.js";
+import { synthesizeWithCommand, SynthesisUnavailableError } from "./chat.js";
 import { asSearchResult, boundedEvidence, isObject, isOwnerWords, parseJsonObject } from "./dream.js";
 import { isRelayedMessage, isUnsafeMemoryText, QUARANTINED_MEMORY_TAG, RELAYED_TAG } from "./memory-safety.js";
 import { StaleDecisionError } from "./store.js";
@@ -74,7 +74,7 @@ const inScope = (record: PathmarkRecord, scope: Scope) => {
 
 export async function reviewPending(store: PathmarkStore, config: PathmarkConfig, options: ReviewOptions = {}): Promise<Record<string, unknown>> {
   if (config.synthesisProvider === "client") {
-    return { status: "synthesis_provider_required", reason: "A review runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, command or openai-compatible." };
+    return { status: "synthesis_provider_required", reason: "A review runs unattended, so it needs PATHMARK_SYNTHESIS_PROVIDER=claude, codex, antigravity, command or openai-compatible." };
   }
   const apply = options.apply === true;
   const max = Math.max(1, Math.min(Math.trunc(options.max ?? 100), 5_000));
@@ -108,9 +108,15 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
 
   const decisions: Decision[] = [];
   const errors: string[] = [];
+  const disabledProviders = new Set<string>();
+  let abortedProvider = false;
   let undecided = 0;
   let stale = 0;
   for (const scope of scopes.values()) {
+    if (abortedProvider) {
+      undecided += scope.records.length;
+      continue;
+    }
     // Decided without the reviewer, and never shown to it: quarantined or unsafe proposals, and replacements whose
     // target is gone, unknown or outside the run's scope (another namespace or project).
     const reviewable: PathmarkRecord[] = [];
@@ -157,9 +163,15 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
             ),
             ...shownFacts.map((record) => asSearchResult({ ...record, tags: [...record.tags, "review-approved-fact"] })),
           ],
+          disabledProviders,
         });
       } catch (error) {
         errors.push(error instanceof Error ? error.message : String(error));
+        if (error instanceof SynthesisUnavailableError) {
+          abortedProvider = true;
+          undecided += reviewable.length - offset;
+          break;
+        }
         undecided += batch.length;
         continue;
       }

@@ -75,6 +75,7 @@ const RUSSIAN_STOP_WORDS = new Set("а без более был была был�
 const METADATA_TERM = /^(?:[0-9a-f]{4,}|\d{4,})$/i;
 const NEAR_DUPLICATE_CONTAINMENT = 0.82;
 const RELATIVE_RELEVANCE_CUTOFF = 0.6;
+const SEMANTIC_RELEVANCE_FLOOR = 0.35;
 export function selectRelevantResults(results, query, limit, options = {}) {
     if (results.length === 0 || limit <= 0)
         return [];
@@ -95,20 +96,31 @@ export function selectRelevantResults(results, query, limit, options = {}) {
         const matched = [...queryTerms].filter((term) => terms.has(term));
         const matchWeight = matched.reduce((total, term) => total + termWeight(term), 0);
         const coverage = queryWeight > 0 ? matchWeight / queryWeight : 0;
+        const lexicalRelevance = terms.size === 0 ? 0 : coverage * 100 + matchWeight / Math.sqrt(terms.size);
+        const semanticScore = result.retrieval === "hybrid" && typeof result.semanticScore === "number" && Number.isFinite(result.semanticScore)
+            ? result.semanticScore
+            : 0;
+        const semanticRelevance = semanticScore >= SEMANTIC_RELEVANCE_FLOOR ? semanticScore * 80 : 0;
         return {
             result,
-            relevance: terms.size === 0 ? 0 : coverage * 100 + matchWeight / Math.sqrt(terms.size),
+            relevance: Math.max(lexicalRelevance, semanticRelevance),
             coverage,
             matchedCount: matched.length,
             scopeMatches: [...queryTerms].filter((term) => scopeTerms.has(term)).length,
+            semanticScore,
             terms,
         };
     })
-        .filter((candidate) => candidate.relevance > 0 && candidate.matchedCount >= requiredMatches && candidate.coverage >= minCoverage)
+        .filter((candidate) => {
+        const lexicalPass = candidate.relevance > 0 && candidate.matchedCount >= requiredMatches && candidate.coverage >= minCoverage;
+        const semanticPass = candidate.semanticScore >= SEMANTIC_RELEVANCE_FLOOR;
+        return lexicalPass || semanticPass;
+    })
         .sort((a, b) => b.scopeMatches - a.scopeMatches ||
+        b.relevance - a.relevance ||
         b.coverage - a.coverage ||
         b.matchedCount - a.matchedCount ||
-        b.relevance - a.relevance ||
+        b.semanticScore - a.semanticScore ||
         b.result.score - a.result.score ||
         b.result.record.createdAt.localeCompare(a.result.record.createdAt));
     if (ranked.length === 0)

@@ -11,6 +11,8 @@ const TARGET_ALIASES = {
     "open-code": "opencode",
     gemini: "gemini-cli",
     "gemini-cli": "gemini-cli",
+    antigravity: "antigravity",
+    agy: "antigravity",
     generic: "generic",
     mcp: "generic",
     "openai-compatible": "openai-compatible",
@@ -29,6 +31,7 @@ const TARGETS = [
     "cursor",
     "opencode",
     "gemini-cli",
+    "antigravity",
     "generic",
     "openai-compatible",
     "command",
@@ -212,6 +215,55 @@ function setupGuide(target) {
             ],
         };
     }
+    if (target === "antigravity") {
+        const storeEnv = `PATHMARK_STORE_DIR=${shellQuote(config.storeDir)}`;
+        return {
+            target,
+            title: "Antigravity (agy)",
+            summary: "Register Pathmark as a global MCP server and lifecycle hook set in ~/.gemini/config/ for Antigravity.",
+            config: {
+                mcp_config: {
+                    mcpServers: {
+                        pathmark: {
+                            command: "pathmark",
+                            args: [],
+                            env,
+                        },
+                    },
+                },
+                hooks: {
+                    pathmark: {
+                        SessionStart: [
+                            {
+                                type: "command",
+                                command: `${storeEnv} pathmark hook session-start --client=antigravity`,
+                                timeout: 30,
+                            },
+                        ],
+                        PreInvocation: [
+                            {
+                                type: "command",
+                                command: `${storeEnv} pathmark hook before-agent --client=antigravity`,
+                                timeout: 20,
+                            },
+                        ],
+                        Stop: [
+                            {
+                                type: "command",
+                                command: `${storeEnv} pathmark hook after-agent --client=antigravity`,
+                                timeout: 20,
+                            },
+                        ],
+                    },
+                },
+            },
+            notes: [
+                "Place mcp_config in ~/.gemini/config/mcp_config.json and hooks in ~/.gemini/config/hooks.json (or inside your T3 Code Antigravity provider config dir).",
+                "PreInvocation automatically ignores invocationNum > 0 so prompt capture runs once per user turn.",
+                "Use the same PATHMARK_STORE_DIR as Claude Code and Codex to share one canonical store across harnesses.",
+            ],
+        };
+    }
     if (target === "claude-desktop" || target === "cursor" || target === "generic") {
         const title = target === "claude-desktop" ? "Claude Desktop" : target === "cursor" ? "Cursor" : "Generic MCP Client";
         return {
@@ -308,6 +360,6 @@ function renderGuide(guide) {
 function shellQuote(value) {
     if (/^[A-Za-z0-9_./:@-]+$/.test(value))
         return value;
-    return JSON.stringify(value);
+    return `'${value.replaceAll("'", "'\\''")}'`;
 }
 //# sourceMappingURL=setup.js.map

@@ -21,7 +21,24 @@ export interface CompactOptions {
     retentionDays?: number;
     /** Keep tombstones (deleted or superseded records) this many days so a merge can carry the delete to other copies. 0 drops them all. */
     tombstoneDays?: number;
+    /** Force SQLite VACUUM even if no JSONL records were removed. */
+    vacuum?: boolean;
     dryRun?: boolean;
+}
+export interface AliasApplyResult {
+    applied: boolean;
+    updatedRecords: number;
+    aliasesLoaded: number;
+    byAlias: Record<string, number>;
+    backupFile?: string;
+}
+export interface EmbeddingSyncResult {
+    model: string;
+    embedded: number;
+    skipped: number;
+    pruned: number;
+    remaining: number;
+    dryRun: boolean;
 }
 export declare function closeOpenStores(): Promise<void>;
 export declare class PathmarkStore {
@@ -47,8 +64,12 @@ export declare class PathmarkStore {
     listConclusions(input?: {
         status?: PathmarkApprovalStatus;
         tags?: string[];
+        anyTags?: string[];
+        excludeTags?: string[];
+        excludeTagPrefixes?: string[];
         limit?: number;
         offset?: number;
+        orderBy?: "updatedAt" | "snapshotPriority";
     }): Promise<PathmarkRecord[]>;
     proposeConclusion(input: Omit<PathmarkRecordDraft, "kind" | "approval">, options?: AddRecordsOptions): Promise<{
         record: PathmarkRecord;
@@ -57,6 +78,7 @@ export declare class PathmarkStore {
     decideConclusion(id: string, status: "approved" | "rejected", patch?: {
         text?: string;
         tags?: string[];
+        evidenceIds?: string[];
         decidedBy?: string;
         note?: string;
         inheritPlacement?: boolean;
@@ -115,6 +137,18 @@ export declare class PathmarkStore {
     diagnose(): Promise<StoreDiagnosis>;
     purge(options: PurgeOptions): Promise<StoreMaintenanceResult>;
     compact(options?: CompactOptions): Promise<StoreMaintenanceResult>;
+    applyAliases(options?: {
+        dryRun?: boolean;
+    }): Promise<AliasApplyResult>;
+    syncEmbeddings(options?: {
+        limit?: number;
+        kind?: PathmarkRecordKind;
+        namespace?: string;
+        allNamespaces?: boolean;
+        allowRemoteMultiNamespace?: boolean;
+        batchSize?: number;
+        dryRun?: boolean;
+    }): Promise<EmbeddingSyncResult>;
     backup(destination?: string): Promise<string>;
     exportTo(destination: string, options?: {
         tags?: string[];

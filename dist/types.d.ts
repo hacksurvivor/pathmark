@@ -75,15 +75,21 @@ export interface PathmarkRecordDraft {
     approval?: PathmarkApproval;
     evidenceIds?: string[];
 }
+export type PathmarkSynthesisProvider = "client" | "command" | "codex" | "claude" | "antigravity" | "openai-compatible";
+export type PathmarkEmbeddingProvider = "openai-compatible" | "ollama" | "command";
 export interface PathmarkConfig {
     storeDir: string;
     memoryFile: string;
-    synthesisProvider: "client" | "command" | "codex" | "claude" | "openai-compatible";
+    synthesisProvider: PathmarkSynthesisProvider;
+    synthesisFallbacks?: Array<Exclude<PathmarkSynthesisProvider, "client">>;
     chatCommand?: string;
     codexCommand: string;
     codexModel?: string;
     claudeCommand: string;
     claudeModel?: string;
+    antigravityCommand?: string;
+    antigravityModel?: string;
+    antigravityHome?: string;
     openaiBaseUrl: string;
     openaiApiKey?: string;
     openaiModel?: string;
@@ -108,6 +114,12 @@ export interface PathmarkConfig {
     rerankCommand?: string;
     hybridCandidateLimit: number;
     retrievalTimeoutMs: number;
+    embeddingProvider?: PathmarkEmbeddingProvider;
+    embeddingUrl?: string;
+    embeddingModel?: string;
+    embeddingApiKey?: string;
+    embeddingCommand?: string;
+    embeddingTimeoutMs?: number;
     exportEncryptionKey?: string;
 }
 export interface SearchResult {
@@ -115,6 +127,7 @@ export interface SearchResult {
     score: number;
     matchedTerms: string[];
     retrieval?: "lexical" | "hybrid";
+    semanticScore?: number;
 }
 export interface StoreDiagnosis {
     totalRecords: number;
@@ -133,6 +146,7 @@ export interface StoreMaintenanceResult extends StoreDiagnosis {
     applied: boolean;
     removedRecords: number;
     backupFile?: string;
+    vacuumed?: boolean;
 }
 export interface ActivityRetentionResult {
     applied: boolean;
