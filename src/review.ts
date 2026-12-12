@@ -112,6 +112,8 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
   let abortedProvider = false;
   let undecided = 0;
   let stale = 0;
+  // Facts this run retired itself: not a change behind the reviewer's back, so they never make a verdict stale.
+  const retiredHere = new Set<string>();
   for (const scope of scopes.values()) {
     if (abortedProvider) {
       undecided += scope.records.length;
@@ -202,11 +204,13 @@ export async function reviewPending(store: PathmarkStore, config: PathmarkConfig
           // the store checks them under its write lock, so anything edited meanwhile waits for the next run.
           const seen: Record<string, string> = Object.fromEntries([...evidence.values()].map((item) => [item.id, item.updatedAt]));
           for (const fact of shownFacts) seen[fact.id] = fact.updatedAt;
+          for (const id of retiredHere) delete seen[id];
           const result = await applyDecision(store, record, decision, seen, errors, () => (stale += 1));
           if (result && decision.verdict === "approve") {
             // Later batches see the new fact and no longer the one it retired.
             const retired = record.supersedes;
             if (retired) {
+              retiredHere.add(retired);
               byId.delete(retired);
               const index = approved.findIndex((fact) => fact.id === retired);
               if (index >= 0) approved.splice(index, 1);

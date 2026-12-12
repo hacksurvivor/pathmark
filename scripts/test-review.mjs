@@ -65,7 +65,7 @@ try {
       'if (input.includes("proposal p-other-client")) verdicts.push({ id: "p-other-client", verdict: "approve", reason: "Supported." });',
       `if (input.includes("proposal p-race")) { const { PathmarkStore } = await import(${JSON.stringify(path.resolve("dist/store.js"))}); const { loadConfig } = await import(${JSON.stringify(path.resolve("dist/config.js"))}); process.env.PATHMARK_STORE_DIR = ${JSON.stringify(path.join(temp, "store"))}; const s = new PathmarkStore(loadConfig()); await s.update("ev-race", { text: "Delta moved to Lisbon (edited during review)." }); verdicts.push({ id: "p-race", verdict: "approve", reason: "Supported." }); }`,
       'if (input.includes("QUARANTINED-TEXT") || input.includes("client-only evidence")) { process.stdout.write("leak"); process.exit(0); }',
-      'for (const id of ["p-crossev", "p-crosstarget"]) if (input.includes(`proposal ${id}`)) verdicts.push({ id, verdict: "approve", reason: "Supported." });',
+      'for (const id of ["p-crossev", "p-crosstarget", "p-eps-new", "p-eps-other"]) if (input.includes(`proposal ${id}`)) verdicts.push({ id, verdict: "approve", reason: "Supported." });',
       'if (input.includes("proposal p-transient")) verdicts.push({ id: "p-transient", verdict: "reject", reason: "Transient status." });',
       'verdicts.push({ id: "not-in-batch", verdict: "approve", reason: "ignored" });',
       "process.stdout.write(JSON.stringify({ verdicts }));",
@@ -135,6 +135,18 @@ try {
   const scoped = await reviewPending(store, reviewConfig, { apply: true, namespace: "client-b" });
   assert.equal((await status("p-ns")).status, "approved");
   assert.equal(scoped.reviewed, 1, "a namespaced run decides only that namespace");
+
+  // A batch whose own approval retires a fact it showed: the other verdicts in that batch still apply.
+  await store.addRecords([
+    { id: "ev-eps", kind: "memory", text: "Epsilon builds run on the PC nightly with the docker cache, then push images to the registry.", tags: ["project:epsilon", "role-user", "codex-raw"], source: "test", createdAt: recent(200) },
+    { id: "eps-fact", kind: "conclusion", text: "Epsilon builds run on the PC nightly with the docker cache.", tags: ["project:epsilon", "approval-approved"], source: "test", approval: { status: "approved", proposedAt: recent(300), decidedAt: recent(300) } },
+    { ...pending("p-eps-new", "Epsilon builds run on the PC nightly with the docker cache and buildx.", { evidenceIds: ["ev-eps"], supersedes: "eps-fact" }), tags: ["project:epsilon", "approval-pending"], createdAt: recent(102) },
+    { ...pending("p-eps-other", "Epsilon nightly builds on the PC push docker images to the registry.", { evidenceIds: ["ev-eps"] }), tags: ["project:epsilon", "approval-pending"] },
+  ]);
+  const own = await reviewPending(store, reviewConfig, { apply: true, projects: ["epsilon"] });
+  assert.equal(own.stale, 0, "the run's own retirement of a shown fact never makes its verdicts stale");
+  assert.equal((await status("p-eps-new")).status, "approved");
+  assert.equal((await status("p-eps-other")).status, "approved");
   console.log("review tests passed");
 } finally {
   await rm(temp, { recursive: true, force: true });
