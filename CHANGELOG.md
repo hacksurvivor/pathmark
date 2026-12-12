@@ -6,6 +6,7 @@ The README keeps the newest user-facing changes at the top. Detailed, immutable 
 
 ## Releases
 
+- [v0.2.4](docs/releases/v0.2.4.md): zod 4, clearing the last `npm audit` advisory; tool behavior unchanged.
 - [v0.2.3](docs/releases/v0.2.3.md): `pathmark review` lets an agent decide pending conclusions against their evidence; Antigravity support; provider fallback for synthesis; optional hybrid semantic search; captures tagged by git project and harness.
 - [v0.2.2](docs/releases/v0.2.2.md): relayed messages (T3 tool messages, delegate results, notifications, handoffs) are tagged at capture and never count as the user's words for dream auto-approval.
 - [v0.2.1](docs/releases/v0.2.1.md): the session-start snapshot finds the current project's conclusions in large stores, snapshot lookups use project aliases and respect namespaces, and replacements keep their page tags.

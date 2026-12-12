@@ -1,6 +1,6 @@
 {
   "name": "pathmark",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "mcpName": "io.github.hacksurvivor/pathmark",
   "description": "Local-first intent, evidence, and provenance for Codex, Claude Code, Cursor, Gemini CLI, and MCP agents.",
   "type": "module",
@@ -71,7 +71,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
