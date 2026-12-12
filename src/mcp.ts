@@ -39,7 +39,7 @@ export async function runMcpServer(): Promise<void> {
     {
       name: "pathmark",
       title: "Pathmark",
-      version: "0.2.3",
+      version: "0.2.4",
       websiteUrl: "https://github.com/hacksurvivor/pathmark",
     },
     { instructions: SERVER_INSTRUCTIONS },
